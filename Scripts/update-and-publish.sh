@@ -17,11 +17,10 @@ echo "========================================"
 echo "Changing to repository directory..."
 cd "$REPO_DIR"
 
-# Pull latest changes from git
+# Switch to master and pull the latest changes from git
 echo "Pulling latest changes from git..."
+git checkout master
 git pull
-
-git checkout Troye/RotaryAxis
 
 # Restore dependencies
 echo "Restoring dependencies..."

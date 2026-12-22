@@ -1,0 +1,21 @@
+<Solution>
+  <Folder Name="/.github/" />
+  <Folder Name="/.github/workflows/">
+    <File Path=".github/workflows/dotnet.yml" />
+  </Folder>
+  <Folder Name="/Scripts/">
+    <File Path="Scripts/commands.txt" />
+    <File Path="Scripts/MotorController.desktop" />
+    <File Path="Scripts/PREEMPT_RT.txt" />
+    <File Path="Scripts/samba.txt" />
+    <File Path="Scripts/update-and-publish.sh" />
+  </Folder>
+  <Folder Name="/Solution Items/">
+    <File Path="CLAUDE.md" />
+    <File Path="global.json" />
+    <File Path="README.md" />
+  </Folder>
+  <Project Path="MotorController/MotorController.csproj" />
+  <Project Path="Test/Test.csproj" />
+  <Project Path="UI/UI.csproj" />
+</Solution>

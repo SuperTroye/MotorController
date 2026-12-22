@@ -147,11 +147,9 @@ Tests use NSubstitute to mock `IGpioController` interface, allowing full unit te
 
 ## Documentation
 
-- **Copilot Instructions**: `.github/copilot-instructions.md` - Comprehensive development guide
-- **Project Specs**: 
-  - `MotorController/specs.md` - Library requirements
-  - `UI/specs.md` - GUI requirements
-  - `Test/specs.md` - Testing requirements
+- [CLAUDE.md](CLAUDE.md) - Development guide: commands, project layout and rules for changing the code
+- [Controller design](MotorController/Docs/SynchronizedDualAxisController.md) - Speed ramp, rotary synchronization, limit switches and homing
+- [Rotary axis spec](MotorController/Docs/spec.md) - Original requirements for the synchronized rotary axis
 
 ## Support
 
