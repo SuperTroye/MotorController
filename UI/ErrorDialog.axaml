@@ -1,0 +1,14 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="UI.ErrorDialog"
+        Title="Error"
+        SizeToContent="WidthAndHeight"
+        MinWidth="250" MaxWidth="600"
+        CanResize="False"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner">
+  <StackPanel Margin="20" Spacing="10">
+    <TextBlock x:Name="MessageLabel" TextWrapping="Wrap" HorizontalAlignment="Center" />
+    <Button Content="OK" Height="50" HorizontalAlignment="Stretch" Click="OnOkClicked" />
+  </StackPanel>
+</Window>

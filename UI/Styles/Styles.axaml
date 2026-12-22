@@ -1,0 +1,57 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!-- Icons are drawn rather than typed as ▲ ◀ ⌫ ✓ etc. so they don't depend on the fonts installed on the Pi -->
+  <Styles.Resources>
+    <StreamGeometry x:Key="IconUp">M0,10 L6,0 L12,10 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconDown">M0,0 L12,0 L6,10 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconLeft">M10,0 L10,12 L0,6 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconRight">M0,0 L10,6 L0,12 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconStop">M0,0 L14,0 L14,14 L0,14 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconBackspace">M7,0 L22,0 L22,14 L7,14 L0,7 Z M11,4 L17,10 M17,4 L11,10</StreamGeometry>
+    <StreamGeometry x:Key="IconCheck">M0,7 L5,12 L15,0</StreamGeometry>
+    <StreamGeometry x:Key="IconCancel">M0,0 L10,10 M10,0 L0,10</StreamGeometry>
+  </Styles.Resources>
+
+  <!-- ============= BUTTONS ============= -->
+  <Style Selector="Button">
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+
+  <!-- Icons take the button's text colour, so they grey out with it when disabled -->
+  <Style Selector="Button Path">
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Button Path.solid">
+    <Setter Property="Fill" Value="{Binding $self.(TextElement.Foreground)}" />
+  </Style>
+  <Style Selector="Button Path.outline">
+    <Setter Property="Stroke" Value="{Binding $self.(TextElement.Foreground)}" />
+    <Setter Property="StrokeThickness" Value="2" />
+  </Style>
+
+  <!-- ============= LIMIT SWITCH INDICATORS ============= -->
+  <Style Selector="Ellipse.limit-indicator">
+    <Setter Property="Width" Value="24" />
+    <Setter Property="Height" Value="24" />
+    <Setter Property="Margin" Value="3" />
+    <Setter Property="Fill" Value="#00FF00" />
+  </Style>
+  <Style Selector="Ellipse.limit-indicator.triggered">
+    <Setter Property="Fill" Value="#FF0000" />
+  </Style>
+
+  <!-- ============= KEYPAD ============= -->
+  <Style Selector="TextBox.keypad-entry">
+    <Setter Property="TextAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Button.keypad-button">
+    <Setter Property="MinWidth" Value="80" />
+    <Setter Property="MinHeight" Value="60" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="VerticalAlignment" Value="Stretch" />
+  </Style>
+
+</Styles>

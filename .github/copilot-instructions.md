@@ -2,16 +2,16 @@
 
 ## Repository Overview
 
-**Purpose**: C# stepper motor controller library for Raspberry Pi with GTK-based GUI. Controls two synchronized stepper motors (a linear axis and a rotary axis) via GPIO pins with acceleration/deceleration profiles using the David Austin algorithm.
+**Purpose**: C# stepper motor controller library for Raspberry Pi with an Avalonia-based GUI. Controls two synchronized stepper motors (a linear axis and a rotary axis) via GPIO pins with acceleration/deceleration profiles using the David Austin algorithm.
 
-**Project Type**: .NET 10.0 class library with separate GTK UI application  
+**Project Type**: .NET 10.0 class library with separate Avalonia UI application  
 **Size**: ~20MB, comprehensive motor control implementation  
 **Target Platform**: Raspberry Pi (cross-platform development supported via FakeGpioController)  
 **Namespace**: All code uses `MotorControllerApp` namespace
 
 **Architecture**: Solution contains 3 projects:
 - **MotorController** - Core library with synchronized dual-axis motor control logic (class library)
-- **UI** - GTK-based GUI application with configuration screen and keypad widget (console executable)
+- **UI** - Avalonia-based GUI application with keypad widget (console executable)
 - **Test** - XUnit test project with NSubstitute mocking
 
 ## Build Instructions
@@ -88,7 +88,7 @@ The UI application automatically selects:
 - `FakeGpioController.cs` - Mock GPIO with console output and simulated callbacks
 - Exposes internals to Test project via `InternalsVisibleTo`
 
-**UI/** - GTK GUI application project (executable)
+**UI/** - Avalonia GUI application project (executable)
 - `UI.csproj` - Console application project file targeting net10.0
 - `Program.cs` - Entry point with dependency injection setup
   - Uses Microsoft.Extensions.Hosting for dependency injection
@@ -96,18 +96,21 @@ The UI application automatically selects:
   - Builds `SynchronizedDualAxisConfig` from registered configs
   - Registers `ISynchronizedDualAxisController` as `SynchronizedDualAxisController` singleton
   - Platform-specific GPIO controller selection (Raspberry Pi detection via `/proc/device-tree/model`)
-  - GTK application initialization and CSS loading
-- `MotorControlUI.cs` - Main UI controller class
+  - `[STAThread]` `Main` starts Avalonia; `BuildAvaloniaApp()` is required by the XAML previewer
+- `App.axaml` / `App.axaml.cs` - Avalonia application: theme, styles, and creation of `MainWindow` from the DI container
+- `MainWindow.axaml` / `MainWindow.axaml.cs` - Main window layout and logic
   - Receives `ISynchronizedDualAxisController` and `SynchronizedDualAxisConfig`
   - Status display with current speed (RPM) and linear position (inches) with 100ms timer update
   - Control buttons: Move to Position, Stop, Min/Max Limit, increment/decrement speed
-  - Limit switch indicators: DrawingArea widgets (red = triggered, green = released)
+  - Limit switch indicators: `Ellipse` with a `triggered` style class (red = triggered, green = released)
   - Speed slider (5–350 RPM) with real-time `SetTargetSpeed` updates
   - Position entry with touch-friendly keypad dialog
   - Event subscriptions to `MinLimitSwitchTriggered` / `MaxLimitSwitchTriggered`
 - `appsettings.json` - Configuration file with `LinearAxisConfig` and `RotaryAxisConfig` sections
-- `Widgets/Keypad.cs` - Custom keypad widget for numeric input
-- `Styles/style.css` - GTK CSS stylesheet for UI theming
+- `Widgets/Keypad.axaml` / `.axaml.cs` - Custom keypad control for numeric input
+- `KeypadDialog.axaml` / `.axaml.cs` - Modal dialog hosting the keypad; validates the value
+- `ErrorDialog.axaml` / `.axaml.cs` - Modal error message
+- `Styles/Styles.axaml` - Avalonia styles and icon geometries
 - `specs.md` - UI-specific specification document
 - References the MotorController library project
 
@@ -126,7 +129,7 @@ The UI application automatically selects:
 - Exposes internals to Test project via `InternalsVisibleTo`
 
 **UI Project (Executable):**
-- `GirCore.Gtk-4.0` v0.7.0 (GTK GUI library)
+- `Avalonia`, `Avalonia.Desktop`, `Avalonia.Themes.Fluent`, `Avalonia.Fonts.Inter` v12.2.2 (GUI library)
 - `Microsoft.Extensions.Hosting` v10.0.3 (dependency injection and configuration)
 - `Microsoft.Extensions.Logging.Console` v10.0.3 (console logging)
 - `appsettings.json` - Configuration file with ControllerConfig values
@@ -299,7 +302,7 @@ The UI application automatically selects:
   - Always disable both motors in finally block
 
 ### UI Design
-- **GTK 4.0 based** using GirCore bindings
+- **Avalonia 12 based**, XAML with code-behind (no MVVM)
 - **Target Display**: 800x440 touchscreen (decorated, non-resizable window)
 - **Dependency Injection**: Uses Microsoft.Extensions.Hosting with configured services
   - Platform-specific GPIO controller selection (Raspberry Pi detection = GpioControllerWrapper, otherwise FakeGpioController)
@@ -307,10 +310,10 @@ The UI application automatically selects:
   - `LinearAxisConfig` and `RotaryAxisConfig` bound from appsettings.json
   - `SynchronizedDualAxisConfig` assembled in DI with GearRatio=0.4
 
-- **Main Components** (in `MotorControlUI.cs`):
+- **Main Components** (in `MainWindow.axaml`):
   - Accepts `ISynchronizedDualAxisController` and `SynchronizedDualAxisConfig`
   - Status display: Current speed (RPM) and linear position (inches) with 100ms timer update
-  - Limit switch indicators: DrawingArea widgets (red = triggered, green = released)
+  - Limit switch indicators: `Ellipse` with a `triggered` style class (red = triggered, green = released)
   - Control buttons: Move to Position, Stop, Min/Max Limit
   - Fine-adjust buttons: ▲/▼ increment/decrement speed by 1 RPM
   - Speed slider (5–350 RPM) with real-time `SetTargetSpeed()` calls during motion
@@ -322,7 +325,7 @@ The UI application automatically selects:
   - Motor decelerates smoothly before stopping
   - CancellationToken cancellation is reserved for emergency stops only
 
-- **Keypad Widget** (`UI/Widgets/Keypad.cs`):
+- **Keypad Widget** (`UI/Widgets/Keypad.axaml`):
   - Custom Grid-based numeric keypad (0-9, backspace, confirm, cancel)
   - Shown in modal dialog when position entry field is clicked
   - Validates numeric input
@@ -364,15 +367,15 @@ The UI application automatically selects:
 - Actual hardware testing requires Raspberry Pi with connected stepper motors
 
 **GUI changes:**
-- GUI code is in `UI/Program.cs` and `UI/MotorControlUI.cs` using GirCore.Gtk-4.0
+- GUI code is in `UI/MainWindow.axaml` and `UI/MainWindow.axaml.cs` using Avalonia
 - Uses Microsoft.Extensions.Hosting for dependency injection and configuration
 - Configuration loaded from `UI/appsettings.json` (`LinearAxisConfig` and `RotaryAxisConfig` sections)
 - `Program.cs` contains entry point and dependency injection setup
-- `MotorControlUI` class contains all UI logic and receives `ISynchronizedDualAxisController`
+- `MainWindow` class contains the main UI logic and receives `ISynchronizedDualAxisController`
 - Designed for 800x440 touchscreen display (decorated, non-resizable)
-- Custom `Keypad` widget in `UI/Widgets/Keypad.cs` for numeric input
+- Custom `Keypad` control in `UI/Widgets/Keypad.axaml` for numeric input
 - Platform-specific GPIO controller selection in Program.cs using Raspberry Pi detection
-- CSS styling in `UI/Styles/style.css`
+- Styling in `UI/Styles/Styles.axaml`
 - See `UI/specs.md` for GUI requirements and layout
 - UI project references MotorController library project
 
@@ -458,12 +461,12 @@ The UI application automatically selects:
 - GUI entry point: `UI/Program.cs`
   - Dependency injection setup for both axis configs and dual-axis controller
   - Platform-specific GPIO selection (Raspberry Pi detection)
-- Main UI controller: `UI/MotorControlUI.cs`
+- Main window: `UI/MainWindow.axaml` / `UI/MainWindow.axaml.cs`
   - All UI layout and interaction logic
   - Status display and control buttons
   - Event subscriptions to `ISynchronizedDualAxisController`
-- Keypad widget: `UI/Widgets/Keypad.cs`
-- Styles: `UI/Styles/style.css` (GTK CSS stylesheet)
+- Keypad: `UI/Widgets/Keypad.axaml`, shown by `UI/KeypadDialog.axaml`
+- Styles: `UI/Styles/Styles.axaml`
 - Configuration: `UI/appsettings.json` (`LinearAxisConfig` and `RotaryAxisConfig` sections)
 - UI specs: `UI/specs.md`
 - Project file: `UI/UI.csproj`

@@ -1,6 +1,6 @@
 ﻿# MotorController
 
-A C# stepper motor controller library for Raspberry Pi with GTK-based GUI. Controls stepper motors via GPIO pins with smooth acceleration/deceleration profiles using the David Austin algorithm.
+A C# stepper motor controller library for Raspberry Pi with an Avalonia-based GUI. Controls stepper motors via GPIO pins with smooth acceleration/deceleration profiles using the David Austin algorithm.
 
 ## Features
 
@@ -8,7 +8,7 @@ A C# stepper motor controller library for Raspberry Pi with GTK-based GUI. Contr
 - **Thread-Safe Operations**: Async/await pattern with proper cancellation support
 - **Limit Switch Support**: Active-low limit switches with event-driven updates
 - **Cross-Platform Development**: Mock GPIO controller for Windows development
-- **Touch-Friendly GUI**: GTK 4.0-based interface designed for 800x480 touchscreen
+- **Touch-Friendly GUI**: Avalonia-based interface designed for 800x480 touchscreen
 - **Configurable**: Runtime configuration via JSON with GUI settings editor
 - **Well-Tested**: Comprehensive unit tests using XUnit and NSubstitute
 
@@ -21,7 +21,7 @@ A C# stepper motor controller library for Raspberry Pi with GTK-based GUI. Contr
 ## Prerequisites
 
 - .NET SDK 10.0.102 or later
-- For production: Raspberry Pi with GPIO-connected stepper motor driver
+- For production: Raspberry Pi with GPIO-connected stepper motor driver, running a desktop session (Avalonia uses X11, or XWayland under Wayland)
 - For development: Windows or Linux (uses console-based GPIO simulation)
 
 ## Quick Start
@@ -124,7 +124,7 @@ Tests use NSubstitute to mock `IGpioController` interface, allowing full unit te
 - `Microsoft.Extensions.Logging` v10.0.3
 
 ### UI Application
-- `GirCore.Gtk-4.0` v0.7.0
+- `Avalonia`, `Avalonia.Desktop`, `Avalonia.Themes.Fluent`, `Avalonia.Fonts.Inter` v12.2.2
 - `Microsoft.Extensions.Hosting` v10.0.3
 - `Microsoft.Extensions.Logging.Console` v10.0.3
 

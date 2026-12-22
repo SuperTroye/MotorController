@@ -1,0 +1,91 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="UI.MainWindow"
+        Title="Motor Controller"
+        Width="800" Height="480"
+        CanResize="False">
+
+  <StackPanel Margin="20" Spacing="10">
+
+    <!-- Status and fine speed adjustment -->
+    <StackPanel Orientation="Horizontal" Spacing="20" HorizontalAlignment="Center">
+      <StackPanel Spacing="5">
+        <TextBlock Text="Current Speed" HorizontalAlignment="Center" />
+        <TextBlock x:Name="SpeedLabel" Text="0 RPM" HorizontalAlignment="Center" />
+      </StackPanel>
+      <StackPanel Spacing="5">
+        <TextBlock Text="Current Position" HorizontalAlignment="Center" />
+        <TextBlock x:Name="PositionLabel" Text="0.00 in" HorizontalAlignment="Center" />
+      </StackPanel>
+      <StackPanel Spacing="5">
+        <Button x:Name="IncrementButton" Width="50" Height="40" Click="OnIncrementSpeedClicked">
+          <Path Classes="solid" Data="{StaticResource IconUp}" />
+        </Button>
+        <Button x:Name="DecrementButton" Width="50" Height="40" Click="OnDecrementSpeedClicked">
+          <Path Classes="solid" Data="{StaticResource IconDown}" />
+        </Button>
+      </StackPanel>
+    </StackPanel>
+
+    <!-- Limit switch indicators (green = released, red = triggered) -->
+    <StackPanel Orientation="Horizontal" Spacing="20" HorizontalAlignment="Center" Margin="0,10,0,0">
+      <StackPanel Orientation="Horizontal" Spacing="10">
+        <TextBlock Text="Min Limit" VerticalAlignment="Center" />
+        <Ellipse x:Name="MinLimitIndicator" Classes="limit-indicator" />
+      </StackPanel>
+      <StackPanel Orientation="Horizontal" Spacing="10">
+        <TextBlock Text="Max Limit" VerticalAlignment="Center" />
+        <Ellipse x:Name="MaxLimitIndicator" Classes="limit-indicator" />
+      </StackPanel>
+    </StackPanel>
+
+    <!-- Run to limit switch -->
+    <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" Margin="0,20,0,0">
+      <Button x:Name="MinLimitButton" Width="150" Height="50" Click="OnMinLimitButtonClicked">
+        <StackPanel Orientation="Horizontal" Spacing="6">
+          <Path Classes="solid" Data="{StaticResource IconLeft}" />
+          <TextBlock Text="Min Limit" />
+        </StackPanel>
+      </Button>
+      <Button x:Name="MaxLimitButton" Width="150" Height="50" Click="OnMaxLimitButtonClicked">
+        <StackPanel Orientation="Horizontal" Spacing="6">
+          <TextBlock Text="Max Limit" />
+          <Path Classes="solid" Data="{StaticResource IconRight}" />
+        </StackPanel>
+      </Button>
+    </StackPanel>
+
+    <!-- Speed, position and gear ratio inputs -->
+    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="20" Margin="20,20,20,0">
+      <StackPanel Grid.Column="0" Spacing="5">
+        <DockPanel>
+          <TextBlock x:Name="SpeedValueLabel" DockPanel.Dock="Right" Text="50" />
+          <TextBlock Text="Speed (RPM):" />
+        </DockPanel>
+        <Slider x:Name="SpeedSlider" Minimum="5" Maximum="350" Value="50"
+                TickFrequency="1" IsSnapToTickEnabled="True"
+                SmallChange="1" LargeChange="10" />
+      </StackPanel>
+      <StackPanel Grid.Column="1" Spacing="5">
+        <TextBlock Text="Position (in):" />
+        <TextBox x:Name="PositionEntry" Width="168" Text="0" IsReadOnly="True" />
+      </StackPanel>
+      <StackPanel Grid.Column="2" Spacing="5">
+        <TextBlock Text="Gear Ratio:" />
+        <TextBox x:Name="GearRatioEntry" Width="168" IsReadOnly="True" />
+      </StackPanel>
+    </Grid>
+
+    <!-- Move and Stop -->
+    <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" Margin="0,20,0,0">
+      <Button x:Name="MoveButton" Width="180" Height="50" Content="Move to Position" Click="OnMoveButtonClicked" />
+      <Button x:Name="StopButton" Width="150" Height="50" Click="OnStopButtonClicked">
+        <StackPanel Orientation="Horizontal" Spacing="6">
+          <Path Classes="solid" Data="{StaticResource IconStop}" />
+          <TextBlock Text="STOP" />
+        </StackPanel>
+      </Button>
+    </StackPanel>
+
+  </StackPanel>
+</Window>

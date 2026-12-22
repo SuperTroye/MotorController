@@ -1,0 +1,38 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="UI.Widgets.Keypad">
+  <StackPanel Margin="20" Spacing="10">
+
+    <!-- Read-only: input comes from the buttons -->
+    <TextBox x:Name="Entry" Classes="keypad-entry" PlaceholderText="Enter value" IsReadOnly="True" Focusable="False" />
+
+    <Grid ColumnDefinitions="*,*,*,*" RowDefinitions="*,*,*,*" ColumnSpacing="10" RowSpacing="10">
+      <Button Grid.Row="0" Grid.Column="0" Classes="keypad-button" Content="1" Click="OnDigitClicked" />
+      <Button Grid.Row="0" Grid.Column="1" Classes="keypad-button" Content="2" Click="OnDigitClicked" />
+      <Button Grid.Row="0" Grid.Column="2" Classes="keypad-button" Content="3" Click="OnDigitClicked" />
+      <Button Grid.Row="1" Grid.Column="0" Classes="keypad-button" Content="4" Click="OnDigitClicked" />
+      <Button Grid.Row="1" Grid.Column="1" Classes="keypad-button" Content="5" Click="OnDigitClicked" />
+      <Button Grid.Row="1" Grid.Column="2" Classes="keypad-button" Content="6" Click="OnDigitClicked" />
+      <Button Grid.Row="2" Grid.Column="0" Classes="keypad-button" Content="7" Click="OnDigitClicked" />
+      <Button Grid.Row="2" Grid.Column="1" Classes="keypad-button" Content="8" Click="OnDigitClicked" />
+      <Button Grid.Row="2" Grid.Column="2" Classes="keypad-button" Content="9" Click="OnDigitClicked" />
+
+      <Button Grid.Row="3" Grid.Column="0" Classes="keypad-button" Click="OnBackspaceClicked">
+        <Path Classes="outline" Data="{StaticResource IconBackspace}" />
+      </Button>
+      <Button Grid.Row="3" Grid.Column="1" Classes="keypad-button" Content="0" Click="OnDigitClicked" />
+      <Button Grid.Row="3" Grid.Column="2" Classes="keypad-button" Content="." Click="OnPeriodClicked" />
+      <Button Grid.Row="3" Grid.Column="3" Classes="keypad-button" Click="OnConfirmClicked">
+        <Path Classes="outline" Data="{StaticResource IconCheck}" />
+      </Button>
+    </Grid>
+
+    <Button Width="200" Height="50" HorizontalAlignment="Center" Click="OnCancelClicked">
+      <StackPanel Orientation="Horizontal" Spacing="8">
+        <Path Classes="outline" Data="{StaticResource IconCancel}" />
+        <TextBlock Text="Cancel" />
+      </StackPanel>
+    </Button>
+
+  </StackPanel>
+</UserControl>
