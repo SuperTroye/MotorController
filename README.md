@@ -60,14 +60,15 @@ Implements smooth acceleration/deceleration:
 - Acceleration: `cn = cn-1 - (2 * cn-1) / (4n + 1)`
 - Constant speed phase at target RPM
 - Deceleration mirrors acceleration profile
+- Speed changes during a move follow the same ramp
 
 ### Thread Safety
-- Position tracking protected by `SemaphoreSlim`
+- Step generation on a dedicated thread; positions are updated without locks
 - Async/await pattern throughout
 - `CancellationToken` support for all motion methods
 
 ### Microsecond-Precision Timing
-- Custom `MicrosecondSleep()` using `Stopwatch.GetTimestamp()`
+- Steps are timed with `Stopwatch.GetTimestamp()` from when each one was due
 - No Thread.Sleep() (too imprecise for stepper pulses)
 
 ## Usage Examples
@@ -82,7 +83,10 @@ IStepperMotorController motor = serviceProvider.GetRequiredService<IStepperMotor
 await motor.MoveInchesAsync(5.0, 100.0, cancellationToken);
 
 // Run to max limit switch at 50 RPM
-await motor.RunToLimitSwitchAsync(toMaxLimit: true, 50.0, cancellationToken);
+await motor.RunToLimitSwitchAsync(LimitSwitch.Max, 50.0, cancellationToken);
+
+// Home: find the min limit switch, back off, re-approach slowly and set zero there
+await motor.HomeAsync(100.0, cancellationToken);
 
 // Stop with deceleration
 await motor.StopAsync();

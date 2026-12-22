@@ -14,10 +14,13 @@ Implements `ISynchronizedDualAxisController`, which extends `IStepperMotorContro
 |---|---|
 | `MotorController/ISynchronizedDualAxisController.cs` | Interface extending `IStepperMotorController` with `CurrentRotaryPositionDegrees` |
 | `MotorController/SynchronizedDualAxisController.cs` | Full implementation |
+| `MotorController/SpeedRamp.cs` | Decides the delay of each step (acceleration, deceleration, speed changes) |
 | `MotorController/Config/SynchronizedDualAxisConfig.cs` | Combined configuration (already existed) |
 | `MotorController/Config/RotaryAxisConfig.cs` | Rotary axis pin/SPR configuration (already existed) |
 | `MotorController/Config/LinearAxisConfig.cs` | Linear axis configuration (already existed) |
-| `Test/StepperMotorControllerTests.cs` | 30 tests in `SynchronizedDualAxisControllerTests` class appended |
+| `Test/StepperMotorControllerTests.cs` | Unit tests with a mocked GPIO controller |
+| `Test/SpeedRampTests.cs` | Tests of the speed plan, without motors or timing |
+| `Test/MotionTests.cs` | Tests against a simulated machine with limit switches |
 
 ---
 
@@ -57,7 +60,7 @@ var config = new SynchronizedDualAxisConfig
 - `0.4` → rotary turns 0.4× per lead screw revolution (default, matches original mechanical ratio)  
 - `2.0` → rotary turns twice per lead screw revolution  
 
-The ratio can be changed at any time in configuration without hardware changes.
+The ratio can be changed at any time in configuration without hardware changes. A new ratio applies from the next motion, starting at the position both axes are in.
 
 ---
 
@@ -65,47 +68,55 @@ The ratio can be changed at any time in configuration without hardware changes.
 
 ### Single Step-Generation Loop
 
-Both axes are driven from one `Task.Run` loop inside `ExecuteMotionInternalAsync`. The linear axis owns the timing via the **David Austin algorithm**. The rotary axis receives the exact same delay value at every iteration, giving it the identical acceleration and deceleration profile automatically — no separate ramp calculation is needed for the rotary axis.
+Both axes are driven from one loop, `RunSegment`, on a dedicated thread. A public call such as `MoveInchesAsync` runs one segment; `HomeAsync` runs several.
 
-### DDA Accumulator — Zero Long-Term Drift
+### `SpeedRamp` — One Decision per Step
 
-The rotary steps per linear step is a rational number:
+There is no plan made at the start of a move. Before every step, `SpeedRamp` chooses to go one level up, one level down, or hold, on a ladder of **David Austin** delays:
+
+```
+level 0:  c0 = 0.676 × sqrt(2/α) × 10⁶ µs
+level n:  cn = cn-1 − 2·cn-1 / (4n + 1)
+```
+
+A step changes the level by at most one, so the level is also the number of steps needed to stop. Slowing down starts when the level would exceed the steps remaining, or when the speed is above the target. Because of this, the target speed can change at any moment, including during acceleration and the final deceleration, and the motor still ramps and still ends at rest on the last step.
+
+### Rotary Position — No Drift
+
+The rotary position is calculated from the linear position, not accumulated:
 
 ```
 rotaryStepsPerLinearStep = GearRatio × RotarySPR / LinearSPR
+rotaryPosition = round((linearPosition − origin) × rotaryStepsPerLinearStep)
 ```
 
-A `double rotaryAccumulator` carries the sub-step fractional remainder forward across every step. Integer pulses are only fired when the accumulator crosses a whole number boundary. This is mathematically equivalent to LinuxCNC's stepgen DDA and guarantees **zero long-term positional drift** between the axes regardless of how non-integer the ratio is.
-
-**Example** — `GearRatio = 0.5`, both axes at `SPR_400`:
-
-```
-rotaryStepsPerLinearStep = 0.5 × 400 / 400 = 0.5
-
-Step 0: acc = 0.0 + 0.5 = 0.5  → 0 rotary pulses, remainder 0.5
-Step 1: acc = 0.5 + 0.5 = 1.0  → 1 rotary pulse,  remainder 0.0
-Step 2: acc = 0.0 + 0.5 = 0.5  → 0 rotary pulses, remainder 0.5
-...
-```
-
-Over 400 linear steps → exactly 200 rotary pulses. No drift.
+At each linear step, the rotary axis gets as many pulses as it takes to reach that position. The error is never more than half a rotary step, over any number of moves and changes of direction. The origin moves only when the gear ratio changes. `ResetPositionAsync` and `HomeAsync` change the displayed zero, not the gearing.
 
 ### `FireStepPeriod` — Stopwatch-Anchored Timing
 
-The entire step period is consumed inside `FireStepPeriod` using `Stopwatch.GetTimestamp()` spin-waits. This means:
-
-- The outer loop always advances at the correct linear rate
-- Rotary pulses are inserted **within** the step period, not added on top of it
-- When multiple rotary pulses fall in one step, they are spaced evenly across the period
+- Each step is timed from when it was **due**, so time spent between steps doesn't slow the motor down
+- After a longer interruption, it catches up by at most 10% of a step period at a time
+- Rotary pulses are inserted **within** the step period, spaced evenly
+- The direction pins are set 20 µs before the first pulse, and pulses are at least 2.5 µs wide
 
 ```
 |<-------- one linear step period -------->|
 |  linear HIGH | linear LOW | rot | rot   |
 ```
 
-### Acceleration Inheritance
+The rotary axis therefore follows the linear acceleration profile automatically and has no `Acceleration` setting of its own.
 
-Because the rotary axis uses the same `delayMicroseconds` value as the linear axis at every step, it automatically follows the full David Austin acceleration and deceleration profile. No separate `Acceleration` parameter is needed or used for the rotary axis.
+### Limit Switches
+
+Every motion watches the switch it is moving **towards**, from the first step:
+
+- Already triggered: nothing moves
+- Triggers during the motion: decelerates to a stop within 300 steps (`MaxLimitDecelerationSteps`), more steeply than `Acceleration` if necessary
+- Moving away from a triggered switch is allowed
+
+### Homing
+
+`HomeAsync` runs to the min switch at the given speed, backs off until it releases plus 0.02 in, approaches it again at 20 RPM and sets zero there. The last approach is always at the same speed, so zero doesn't depend on the speed of the first one. It throws, without resetting the position, if the switch doesn't release within 0.5 in or isn't found again.
 
 ### GPIO
 
@@ -119,7 +130,7 @@ Because the rotary axis uses the same `delayMicroseconds` value as the linear ax
 
 The rotary axis has **no limit switches** because it rotates continuously.
 
-Active-low limit switches with internal pull-up resistors (`PinMode.InputPullUp`) — same convention as `StepperMotorController`.
+Limit switches are active-low. The pins are opened as `PinMode.Input`, so they need **external pull-up resistors**.
 
 ---
 
@@ -129,6 +140,7 @@ Active-low limit switches with internal pull-up resistors (`PinMode.InputPullUp`
 // Inherited from IStepperMotorController:
 Task MoveInchesAsync(double inches, double rpm, CancellationToken cancellationToken = default);
 Task RunToLimitSwitchAsync(LimitSwitch direction, double rpm, CancellationToken cancellationToken = default);
+Task<bool> HomeAsync(double rpm, CancellationToken cancellationToken = default);
 Task StopAsync();
 Task ResetPositionAsync();
 void SetTargetSpeed(double rpm);
@@ -142,7 +154,7 @@ event EventHandler? MaxLimitSwitchTriggered;
 double CurrentRotaryPositionDegrees { get; }
 ```
 
-`CurrentRotaryPositionDegrees` accumulates the total angular displacement of the rotary axis since construction (or last reset). It is thread-safe via its own `SemaphoreSlim`.
+`CurrentRotaryPositionDegrees` is the total angular displacement of the rotary axis since construction.
 
 ---
 
@@ -198,8 +210,10 @@ Consistent with `StepperMotorController`:
 
 | Trigger | Mechanism | Result |
 |---|---|---|
-| `StopAsync()` | Sets `_stopRequested = true` | Graceful deceleration, no exception |
-| `CancellationToken` cancelled | Hard cancel via linked CTS | Immediate stop, throws `OperationCanceledException` |
+| `StopAsync()` | Sets `StopRequested` on the current motion | Graceful deceleration, no exception. Completes once stopped |
+| Limit switch ahead | Checked every step | Deceleration within 300 steps |
+| `CancellationToken` cancelled | Checked every step | Immediate stop without deceleration, no exception |
+| `Dispose()` | Cancels, then waits for the motion thread | Immediate stop after the current pulse |
 
 Both axes stop together because they share the same loop.
 
@@ -209,17 +223,16 @@ Both axes stop together because they share the same loop.
 
 | State | Protection |
 |---|---|
-| `_currentLinearPositionSteps` | `SemaphoreSlim _positionLock` |
-| `_currentRotaryPositionSteps` | `SemaphoreSlim _rotaryPositionLock` |
-| `_targetRpm` | `Interlocked.Exchange` / `CompareExchange` |
-| `_stopRequested` | `volatile bool` |
-| Limit switch state | Written from GPIO callback thread, read from motion loop |
+| `_linearSteps`, `_rotarySteps`, `_linearZeroSteps` | `Interlocked`; steps are written only by the motion thread |
+| `_targetRpm` | `Volatile` |
+| `_currentMotion`, `StopRequested`, limit switch state | `volatile` |
+| Gearing origin | Used only while holding `_motionLock` |
 
 ---
 
 ## Testing
 
-30 unit tests in `Test/StepperMotorControllerTests.cs` inside `SynchronizedDualAxisControllerTests`.
+See the test files listed above.
 
 Key test cases:
 

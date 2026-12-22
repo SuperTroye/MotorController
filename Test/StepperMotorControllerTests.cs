@@ -1085,43 +1085,6 @@ public class StepperMotorControllerTests : IDisposable
     }
 
     [Fact]
-    public async Task SetTargetRpm_ShouldNotAffectAccelerationPhase()
-    {
-        // Arrange - Very short motion so most of it is acceleration/deceleration
-        var testConfig = new SynchronizedDualAxisConfig
-        {
-            LinearAxisConfig = new LinearAxisConfig
-            {
-                PulsePin = 21,
-                DirectionPin = 20,
-                MinLimitSwitchPin = 24,
-                MaxLimitSwitchPin = 23,
-                StepsPerRevolution = StepsPerRevolution.SPR_400,
-                LeadScrewThreadsPerInch = 10.0,
-                Acceleration = 5000.0
-            }
-        };
-        var mockGpio = Substitute.For<IGpioController>();
-        var mockLogger = CreateMockLogger();
-        mockGpio.Read(Arg.Any<int>()).Returns(PinValue.High);
-        using var controller = new SynchronizedDualAxisController(mockGpio, testConfig, mockLogger);
-
-        // Act - Start very short motion and immediately try to change speed
-        var motionTask = Task.Run(async () => await controller.MoveInchesAsync(0.05, 60, CancellationToken.None), CancellationToken.None);
-        controller.SetTargetSpeed(120); // Try to change during acceleration
-        await motionTask;
-
-        // Assert - Should complete without error (speed change ignored during acceleration)
-        // No speed change log should appear because motion is too short
-        mockLogger.DidNotReceive().Log(
-            LogLevel.Information,
-            Arg.Any<EventId>(),
-            Arg.Is<object>(o => o.ToString()!.Contains("Speed changed to 120")),
-            Arg.Any<Exception>(),
-            Arg.Any<Func<object, Exception?, string>>());
-    }
-
-    [Fact]
     public async Task SetTargetRpm_ShouldChangeSpeedDuringRunToLimitSwitch()
     {
         // Arrange

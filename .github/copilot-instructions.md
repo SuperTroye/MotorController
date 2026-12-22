@@ -73,7 +73,8 @@ The UI application automatically selects:
 - `MotorController.csproj` - Library project file targeting net10.0
 - `specs.md` - Detailed specification document (read this for requirements)
 - `ISynchronizedDualAxisController.cs` - Public interface for the dual-axis controller (XML documented)
-- `SynchronizedDualAxisController.cs` - Main controller implementing both linear + rotary axis motion with David Austin algorithm and DDA synchronization
+- `SynchronizedDualAxisController.cs` - Main controller implementing both linear + rotary axis motion with a synchronized rotary axis
+- `SpeedRamp.cs` - Decides the delay of every step (David Austin ramp, speed changes, stopping)
 - `Config/IBaseConfig.cs` - Base interface shared by linear and rotary axis configs
 - `Config/LinearAxisConfig.cs` - Configuration for the linear axis stepper motor (XML documented)
   - Includes `StepsPerRevolution` enum with values: 200, 400, 800, 1600, 3200, 6400, 12800
@@ -116,7 +117,9 @@ The UI application automatically selects:
 
 **Test/** - XUnit test project
 - `Test.csproj` - Test project configuration
-- `StepperMotorControllerTests.cs` - Comprehensive unit tests
+- `StepperMotorControllerTests.cs` - Unit tests with a mocked GPIO controller
+- `SpeedRampTests.cs` - Tests of the speed plan, without motors or timing
+- `MotionTests.cs` - Tests against a simulated machine with limit switches
 - `specs.md` - Test-specific specification document
 - References the MotorController library project
 
@@ -157,64 +160,55 @@ The UI application automatically selects:
   - **Key Methods**:
     - `MoveInchesAsync(double inches, double rpm, CancellationToken)` - Move linear axis (and synchronized rotary) by distance
     - `RunToLimitSwitchAsync(LimitSwitch direction, double rpm, CancellationToken)` - Run until linear limit switch triggered
-    - `StopAsync()` - Sets `_stopRequested` flag to trigger graceful stop with deceleration
+    - `HomeAsync(double rpm, CancellationToken)` - Find the min limit switch, back off, re-approach slowly, set zero
+    - `StopAsync()` - Decelerates to a stop; completes once stopped
     - `ResetPositionAsync()` - Reset linear position to zero (thread-safe)
-    - `SetTargetSpeed(double rpm)` - Dynamically adjust speed during constant-speed phase
-    - `ExecuteMotionAsync(...)` - Internal fixed-step motion (public for testing)
-    - `ExecuteMotionInternalAsync(...)` - Unified motion engine for both axes
+    - `SetTargetSpeed(double rpm)` - Change speed at any time; the motion ramps to it
+    - `RunSegment(...)` - Private step loop for both axes, from rest to rest
   - **Key Properties**:
-    - `CurrentPositionInches` (double) - Thread-safe linear position tracking (blocks on get)
-    - `CurrentRotaryPositionDegrees` (double) - Thread-safe rotary position tracking (blocks on get)
+    - `CurrentPositionInches` (double) - Thread-safe linear position
+    - `CurrentRotaryPositionDegrees` (double) - Thread-safe rotary position
     - `IsMinLimitSwitchTriggered` (bool) - Min limit switch state (active-low, linear axis)
     - `IsMaxLimitSwitchTriggered` (bool) - Max limit switch state (active-low, linear axis)
   - **Events**:
     - `MinLimitSwitchTriggered` - Fired when min limit switch changes state
     - `MaxLimitSwitchTriggered` - Fired when max limit switch changes state
 
-- **Dual-Axis Synchronization (DDA)**:
-  - The rotary axis is synchronized to the linear axis using a DDA (Digital Differential Analyzer) accumulator
-  - `rotaryStepsPerLinearStep = GearRatio × RotarySPR / LinearSPR`
-  - Sub-step residuals are carried forward in the accumulator — zero long-term drift
-  - Both axes share the same David Austin delay value at every iteration
-  - Rotary pulses are fired within the same step period using stopwatch-anchored timing so linear pulse timing is never disturbed
-  - Rotary direction is inverted relative to linear direction (by default)
+- **Dual-Axis Synchronization**:
+  - Rotary position is calculated from linear position, never accumulated: `round(linearSteps × GearRatio × RotarySPR / LinearSPR)`
+  - No drift within a move, between moves, or after moving out and back
+  - A changed gear ratio applies from the next motion, from the current position
+  - Rotary pulses are fired within the linear step period
+  - Rotary direction is inverted relative to linear direction
   - Rotary axis has no limit switches (rotates continuously)
 
 - **Acceleration Algorithm**: David Austin stepper motor algorithm for smooth linear acceleration
   - Initial delay formula: `c0 = 0.676 * sqrt(2/α) * 10^6` microseconds
   - Acceleration step delay: `cn = cn-1 - (2 * cn-1) / (4n + 1)` (decreasing delays)
-  - Deceleration mirrors acceleration profile by reversing the sequence
-  - Constant speed phase maintains target delay between accel/decel
+  - `SpeedRamp` moves at most one ramp level per step, so the level is also the number of steps needed to stop
+  - The decision is made again at every step; nothing is planned at the start of a move
   - Acceleration is based on the linear axis config (`Acceleration` in steps/sec²)
 
 - **Motion Lock**:
   - `SemaphoreSlim _motionLock` serializes motion commands (only one motion at a time)
-  - Acquired at the top of `MoveInchesAsync` and `RunToLimitSwitchAsync`
+  - Acquired in `RunMotionAsync`, which every motion method goes through
   - Released in finally block after motion completes
 
-- **Thread Safety**: 
-  - `SemaphoreSlim _positionLock` protects `_currentLinearPositionSteps`
-  - `SemaphoreSlim _rotaryPositionLock` protects `_currentRotaryPositionSteps`
-  - All position updates acquire lock asynchronously with `WaitAsync()`
-  - `CurrentPositionInches` and `CurrentRotaryPositionDegrees` block synchronously with `Wait()`
+- **Thread Safety**:
+  - Step counts are written only by the motion thread, with `Interlocked`; no locks in the step loop
+  - `_targetRpm`, `StopRequested` and the limit switch states are volatile
 
-- **Async Methods**: All motor control methods return `Task` or `Task<T>`
-  - Motion execution uses `Task.Run()` for background processing
-  - Methods accept `CancellationToken` parameter
+- **Motion thread**: `RunMotionAsync` runs each motion on a dedicated thread, because the step loop busy-waits
+  - Awaits use `ConfigureAwait(false)` so that `Dispose` can wait on the UI thread
 
 - **Cancellation Strategy**:
-  - Uses `volatile bool _stopRequested` flag for StopAsync() coordination
-  - StopAsync() sets `_stopRequested` to true, causing running motion to decelerate gracefully
-  - Creates linked CancellationTokenSource combining external token + internal `_stopTokenSource`
-  - Motion loop checks `_stopRequested` flag and transitions to deceleration when detected
-  - Motion loop checks `CancellationToken` at start of each iteration for emergency/hard stops only
-  - Normal stop button press does NOT cancel the external token (preserves deceleration)
-  - Resets `_stopRequested` to false after motion completes
-  - Throws `OperationCanceledException` only on explicit token cancellation (emergency stop)
+  - `StopAsync()` sets `StopRequested` on the current motion, which decelerates to rest
+  - The `CancellationToken` is for emergency stops only: immediate, without deceleration. No exception is thrown
+  - `Dispose()` cancels and waits for the motion thread before releasing the GPIO pins
 
-- **Precise Timing**: 
-  - `MicrosecondSleep(int microseconds)` method uses Stopwatch for accurate pulse timing
-  - Tight loop comparing `Stopwatch.GetTimestamp()` against calculated ticks
+- **Precise Timing**:
+  - `FireStepPeriod` times each step from when it was due, using `Stopwatch.GetTimestamp()`
+  - No allocations, locks or per-step logging in the step loop
   - No Thread.Sleep() calls (too imprecise for stepper motor pulses)
 
 ### GPIO Abstraction
@@ -270,34 +264,22 @@ The UI application automatically selects:
   - GearRatio hardcoded to 0.4 in `Program.cs` (not from appsettings)
 
 ### Limit Switches
-- **Active-low configuration** with internal pull-up resistors (PinMode.InputPullUp)
+- **Active-low configuration**, opened as `PinMode.Input`: external pull-up resistors are required
 - **Event-driven updates** via GPIO callbacks:
   - `OnMinLimitSwitchChanged` and `OnMaxLimitSwitchChanged` handlers
   - Updates `IsMinLimitSwitchTriggered` / `IsMaxLimitSwitchTriggered` properties
   - Raises public events (`MinLimitSwitchTriggered`, `MaxLimitSwitchTriggered`)
-- **Monitored during motion** to prevent over-travel
+- **Every motion** stops at the switch it is moving towards, and doesn't start if that switch is already triggered
 - **Initial state read** in `InitializePins()` method
-- **Position resets to zero** when RunToLimitSwitchAsync reaches min limit switch
+- **Position resets to zero** in `HomeAsync`, not in `RunToLimitSwitchAsync`
 
 ### Motion Control Patterns
-- **Enable/Disable**: 
-  - `EnableMotors()` enables both linear and rotary motors before motion (set EnablePin LOW if configured)
-  - `DisableMotors()` disables both motors after motion in finally block (set EnablePin HIGH)
-- **Direction**: 
-  - `SetLinearDirection(bool forward)` — HIGH = reverse, LOW = forward
-  - `SetRotaryDirection(bool forward)` — inverted from linear (HIGH = forward, LOW = reverse)
-  - Both directions set before starting motion
-- **Pulse Generation**: 
-  - Write PulsePin HIGH, sleep half delay
-  - Write PulsePin LOW, sleep half delay
-  - Creates square wave with period = delay
-  - Applies independently to both linear and rotary pulse pins within each step period
-- **Position Tracking**: 
-  - Update `_currentLinearPositionSteps` within `_positionLock` for thread safety
-  - Update `_currentRotaryPositionSteps` within `_rotaryPositionLock` for thread safety
-  - Increment/decrement based on direction
+- **Enable/Disable**: `SetMotorsEnabled(bool)` drives both EnablePins (LOW = enabled, if configured) around each motion
+- **Direction**: `SetDirection(bool forward)` sets both pins, then waits 20 µs. Linear LOW = forward; rotary is inverted
+- **Pulse Generation**: `FireStepPeriod` fires one linear pulse, then the rotary pulses of that step, evenly spaced
+- **Position Tracking**: updated after the pulses of each step
 - **Exception Handling**: 
-  - Catch `OperationCanceledException` in public methods for emergency/hard cancellation
+  - `RunMotionAsync` catches `OperationCanceledException` for emergency/hard cancellation
   - Normal stop via StopAsync() does NOT throw exception (graceful deceleration completes normally)
   - Always disable both motors in finally block
 
@@ -341,7 +323,7 @@ The UI application automatically selects:
 2. Make your code changes in the appropriate project
 3. Build: `dotnet build` (check for compilation errors)
 4. Run tests: `dotnet test` (verify all tests still pass)
-5. For motor control logic changes, add new tests in `StepperMotorControllerTests.cs`
+5. For motor control logic changes, add new tests in `SpeedRampTests.cs` or `MotionTests.cs`
 
 ### Common Tasks
 
@@ -349,11 +331,7 @@ The UI application automatically selects:
 - Add to both `MotorController/ISynchronizedDualAxisController.cs` interface and `MotorController/SynchronizedDualAxisController.cs` implementation
 - Make it async (`async Task` or `async Task<T>`)
 - Add `CancellationToken cancellationToken = default` parameter
-- Acquire `_motionLock` at the top using `await _motionLock.WaitAsync(cancellationToken)`
-- Call `EnableMotors()` before motion and `DisableMotors()` in finally block
-- Use `ExecuteMotionInternalAsync(...)` for the actual step-generation loop
-- Check `_stopRequested` flag during motion for graceful stop
-- Acquire `_positionLock` / `_rotaryPositionLock` before updating position fields
+- Use `RunMotionAsync(...)` with one or more `RunSegment(...)` calls; it handles the motion lock, thread, and enable pins
 - Use `ILogger<SynchronizedDualAxisController>` to log important events
 - Add unit tests using NSubstitute to mock `IGpioController`
 - Follow existing patterns (see `MoveInchesAsync`, `RunToLimitSwitchAsync`)
@@ -380,7 +358,7 @@ The UI application automatically selects:
 - UI project references MotorController library project
 
 **Testing changes:**
-- Tests are in `Test/StepperMotorControllerTests.cs`
+- Speed plan: `Test/SpeedRampTests.cs`. Motion, limits, homing: `Test/MotionTests.cs` (simulated machine). GPIO calls: `Test/StepperMotorControllerTests.cs`
 - Use NSubstitute's `Substitute.For<IGpioController>()` to create mocks
 - Create `SynchronizedDualAxisConfig` with `LinearAxisConfig` (and optionally `RotaryAxisConfig`)
 - Setup mock behavior with `.Returns()` method
@@ -407,10 +385,10 @@ The UI application automatically selects:
 - Change the .csproj target framework from net10.0 without testing all projects
 - Modify GPIO pin defaults without understanding hardware constraints
 - Skip `dotnet restore` after `dotnet clean`
-- Block the main thread with synchronous GPIO operations (except MicrosecondSleep)
-- Modify `_currentLinearPositionSteps` without acquiring `_positionLock`
-- Modify `_currentRotaryPositionSteps` without acquiring `_rotaryPositionLock`
-- Use Thread.Sleep() for pulse timing (too imprecise - use MicrosecondSleep)
+- Block the main thread with synchronous GPIO operations
+- Write the step counts from any thread but the motion thread
+- Allocate, lock or log per step inside the step loop
+- Use Thread.Sleep() for pulse timing (too imprecise)
 - Change the namespace from `MotorControllerApp` without updating all projects
 - Modify public interface without updating `ISynchronizedDualAxisController`
 - Change configuration structure without updating appsettings.json
@@ -421,32 +399,26 @@ The UI application automatically selects:
 ### DO:
 - Always run `dotnet restore` before building after clean
 - Keep async methods with `CancellationToken` parameter
-- Use `CreateLinkedTokenSource(cancellationToken, _stopTokenSource.Token)` for motion control
-- Acquire `_motionLock` before executing any motion command
-- Check `_stopRequested` flag during motion loops for graceful stop
+- Start every motion through `RunMotionAsync`
 - Check `CancellationToken` at start of loop iteration for emergency/hard stops only
-- Reset `_stopRequested` to false after motion completes
-- Maintain thread safety for position tracking using SemaphoreSlim (`_positionLock` and `_rotaryPositionLock`)
 - Use FakeGpioController for development/testing on non-Pi platforms
-- Follow the existing David Austin algorithm + DDA synchronization pattern for motion control
+- Change speed only through `SpeedRamp`
 - Add unit tests for new motor control functionality using NSubstitute
-- Use MicrosecondSleep for accurate pulse timing (Stopwatch-based)
+- Use `SpinUntil` for accurate pulse timing (Stopwatch-based)
 - Handle limit switch events properly (active-low logic: LOW = triggered) — linear axis only
 - Add XML documentation comments to public APIs and interfaces
 - Use ILogger for logging important events (initialization, errors, state changes)
 - Update `ISynchronizedDualAxisController` interface when adding public methods
 - Update appsettings.json for new configuration options
-- Dispose of CancellationTokenSource and SemaphoreSlim properly (both position locks and motion lock)
-- Use `Task.Run()` for CPU-intensive motion execution loops
 - Use dependency injection for services in UI application
 - Call StopAsync() from UI stop button (do NOT cancel CancellationToken for normal stops)
-- Call EnableMotors()/DisableMotors() to control both axes simultaneously
 
 ## File Location Quick Reference
 
 **MotorController Library:**
 - Interface: `MotorController/ISynchronizedDualAxisController.cs` (XML documented)
 - Main controller: `MotorController/SynchronizedDualAxisController.cs`
+- Speed plan: `MotorController/SpeedRamp.cs`
 - Base config interface: `MotorController/Config/IBaseConfig.cs`
 - Linear axis config: `MotorController/Config/LinearAxisConfig.cs` (XML documented, includes StepsPerRevolution enum)
 - Rotary axis config: `MotorController/Config/RotaryAxisConfig.cs` (XML documented)
@@ -472,7 +444,7 @@ The UI application automatically selects:
 - Project file: `UI/UI.csproj`
 
 **Tests:**
-- Unit tests: `Test/StepperMotorControllerTests.cs` (comprehensive unit tests for `SynchronizedDualAxisController`)
+- Unit tests: `Test/StepperMotorControllerTests.cs`, `Test/SpeedRampTests.cs`, `Test/MotionTests.cs`
 - Test specs: `Test/specs.md`
 - Project file: `Test/Test.csproj`
 
@@ -488,10 +460,10 @@ Before submitting changes:
 - [ ] `dotnet test` shows all tests passing
 - [ ] No new nullable reference warnings introduced
 - [ ] Async methods maintain CancellationToken support
-- [ ] Motion loops check `_stopRequested` flag and reset it after completion
+- [ ] Speed changes go through `SpeedRamp`
 - [ ] Motion loops check CancellationToken at start of iteration for emergency stops
 - [ ] UI stop button calls StopAsync() without canceling token
-- [ ] Changes maintain thread safety for shared state (`_positionLock` and `_rotaryPositionLock` acquired)
+- [ ] Changes maintain thread safety for shared state
 - [ ] GPIO pin operations follow existing patterns
 - [ ] Motion control incorporates acceleration/deceleration (David Austin)
 - [ ] Limit switch handling works correctly (active-low logic)
@@ -502,7 +474,7 @@ Before submitting changes:
 - [ ] FakeGpioController works on non-Pi platforms for testing
 - [ ] All IDisposable objects properly disposed
 - [ ] Both axes (linear + rotary) initialized and disposed correctly
-- [ ] DDA accumulator used for rotary synchronization (no drift)
+- [ ] Rotary position still derived from linear position (no drift)
 
 ## Key Implementation Details
 
@@ -514,45 +486,9 @@ The acceleration/deceleration profile uses the David Austin algorithm for steppe
 - **Step delay update (deceleration)**: `cn = cn-1 + (2 * cn-1) / (4n - 1)` (delays increase)
 - **Deceleration**: Mirrors acceleration by reversing the delay sequence
 - **Constant speed**: Maintains `targetDelayMicroseconds = 1,000,000 / maxStepsPerSecond`
-- **Short motion handling**: If total steps < accel+decel, reduces both proportionally
+- **Short motion handling**: Accelerates until the steps remaining are only just enough to stop
 
-### RunToLimitSwitchAsync Special Handling
-- **Deceleration limit**: Max 300 steps of deceleration to prevent overshoot
-- **Limit switch detection**: Checks `IsMinLimitSwitchTriggered` / `IsMaxLimitSwitchTriggered` every step (linear axis)
-- **Stop request handling**: Also checks `_stopRequested` flag for user-initiated stop
-- **Deceleration trigger**: Once limit switch detected or stop requested, decelerates for up to 300 steps
-- **Early termination**: Stops after deceleration phase completes
-- **Position reset**: Resets position to zero when min limit switch is reached (in UI handler)
-- **`shouldStartDeceleration` delegate**: Passed to `ExecuteMotionInternalAsync` to detect limit switch during run
-
-### DDA Rotary Synchronization
-- **Accumulator formula**: `rotaryStepsPerLinearStep = GearRatio × RotarySPR / LinearSPR`
-- **Per-step logic**: Add `rotaryStepsPerLinearStep` to `rotaryAccumulator`; fire one rotary pulse for each whole unit accumulated
-- **Zero long-term drift**: Sub-step residual carried forward every linear step
-- **Timing**: Rotary pulses are inserted within the current linear step period using stopwatch-anchored timing
-- **Linear timing unaffected**: The linear pulse delay is never disturbed by rotary pulse insertion
-- **Direction**: Rotary direction is inverted relative to linear (set via `SetRotaryDirection`)
-
-### Thread Safety Strategy
-- **Linear position tracking**: Protected by `SemaphoreSlim _positionLock`
-  - Acquired with `WaitAsync(cancellationToken)` before updates
-  - Always released in finally block
-  - `CurrentPositionInches` property uses synchronous `Wait()` / `Release()`
-- **Rotary position tracking**: Protected by `SemaphoreSlim _rotaryPositionLock`
-  - Same pattern as linear position lock
-  - `CurrentRotaryPositionDegrees` property uses synchronous `Wait()` / `Release()`
-- **Motion serialization**: `SemaphoreSlim _motionLock` prevents concurrent motion commands
-  - Acquired at top of `MoveInchesAsync` and `RunToLimitSwitchAsync`
-  - Released in finally block after motion completes
-- **Limit switch state**: Updated via thread-safe GPIO callbacks (linear axis only)
-  - `IsMinLimitSwitchTriggered` / `IsMaxLimitSwitchTriggered` written from callback thread
-  - Read from motion control loop thread
-- **Motion cancellation**: Two-tier cancellation mechanism
-  - `_stopRequested` flag for graceful stops (user stop button) - allows deceleration
-  - `CancellationToken` for emergency/hard stops - throws immediately, no deceleration
-  - `_stopTokenSource` field for internal stop mechanism
-  - Linked with external cancellation token using `CreateLinkedTokenSource()`
-  - Motion loop checks token at start of iteration, checks `_stopRequested` during iteration
+See `MotorController/Docs/SynchronizedDualAxisController.md` for the speed plan, rotary synchronization, limit switches, homing, stopping and thread safety.
 
 ### Testing Strategy
 - **Mock GPIO operations**: Use NSubstitute's `Substitute.For<IGpioController>()`
@@ -561,28 +497,9 @@ The acceleration/deceleration profile uses the David Austin algorithm for steppe
 - **Verify pulse counts**: Use `.Received(count)` to match expected motion on both linear and rotary pulse pins
 - **Test acceleration calculations**: Verify timing and step counts
 - **Validate limit switch behavior**: Simulate PinValueChangedEventArgs events
-- **Test cancellation**: Verify OperationCanceledException handling
-- **Test disposal**: Ensure proper cleanup of resources including both position locks and motion lock
+- **Test cancellation**: Motion ends immediately and no exception reaches the caller
+- **Test disposal**: Ensure proper cleanup of resources: the motion thread ends before the GPIO pins are released
 - **Thread safety**: Tests verify position updates are atomic
-
-### MicrosecondSleep Implementation
-- **Purpose**: Achieve microsecond-precision delays for stepper motor pulses
-- **Method**: Tight loop using `Stopwatch.GetTimestamp()` for high-resolution timing
-- **Calculation**: Convert microseconds to ticks using `Stopwatch.Frequency`
-- **Blocking**: Spins on CPU without yielding (necessary for precision)
-- **Usage**: Called twice per step (HIGH half-period, LOW half-period)
-
-### Disposal Pattern
-- **IDisposable implementation**: Proper cleanup of unmanaged resources
-- **Disposed flag**: `_disposed` field prevents double disposal
-- **Resource cleanup order**:
-  1. Cancel and dispose `_stopTokenSource`
-  2. Dispose `_positionLock` semaphore
-  3. Dispose `_rotaryPositionLock` semaphore
-  4. Dispose `_motionLock` semaphore
-  5. Dispose `_gpio` controller (closes all pins)
-- **Test cleanup**: Tests implement IDisposable to call controller.Dispose()
-- **UI cleanup**: UI uses `using var` for motorController disposal
 
 ---
 

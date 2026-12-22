@@ -10,90 +10,87 @@ namespace MotorControllerApp;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The rotary axis is treated as if it were geared to the linear axis lead screw.
-/// A DDA (Digital Differential Analyzer) accumulator advances the rotary motor by exactly
-/// <c>GearRatio × (RotarySPR / LinearSPR)</c> rotary steps per linear step, with sub-step
-/// residual carried forward so there is zero long-term drift.
+/// The rotary axis is treated as if it were geared to the linear axis lead screw. Its position is
+/// always calculated from the linear position, as <c>GearRatio × (RotarySPR / LinearSPR)</c> rotary
+/// steps per linear step rounded to the nearest step. Rounding is never accumulated, so there is no
+/// drift within a move, between moves, or after moving out and back.
 /// </para>
 /// <para>
-/// Both motors share the same David Austin delay value at every iteration; the rotary axis
-/// inherits the linear axis's acceleration and deceleration profile automatically.
-/// Rotary pulses are fired within the same step period using stopwatch-anchored timing so the
-/// linear pulse timing is never disturbed.
+/// <see cref="SpeedRamp"/> decides the delay of every linear step. Rotary pulses are fired within the
+/// same step period, so the rotary axis inherits the linear axis's acceleration and deceleration.
 /// </para>
 /// <para>
-/// The rotary axis does not have limit switches because it rotates continuously.
+/// Every motion stops at the limit switch it is moving towards; moving away from a triggered switch is
+/// allowed. The rotary axis does not have limit switches because it rotates continuously.
 /// </para>
 /// </remarks>
 public class SynchronizedDualAxisController : ISynchronizedDualAxisController
 {
+    /// <summary>Longest stopping distance, in linear steps, once a limit switch has triggered.</summary>
+    internal const int MaxLimitDecelerationSteps = 300;
+
+    // --- homing ---
+    private const double HomingBackOffRpm = 50;
+    private const double HomingApproachRpm = 20;
+    private const double HomingMaxBackOffInches = 0.5;
+    private const double HomingClearanceInches = 0.02;
+    private static readonly TimeSpan HomingPause = TimeSpan.FromMilliseconds(100);
+
+    // --- pulse timing ---
+    private const double DirectionSetupMicroseconds = 20;
+    private const double MinPulseMicroseconds = 2.5;
+    private static readonly double TicksPerMicrosecond = Stopwatch.Frequency / 1_000_000.0;
+
     private readonly IGpioController _gpio;
     private readonly SynchronizedDualAxisConfig _config;
     private readonly ILogger<SynchronizedDualAxisController> _logger;
 
-    // --- linear axis state ---
-    private readonly SemaphoreSlim _positionLock = new(1, 1);
     private readonly SemaphoreSlim _motionLock = new(1, 1);
-    private CancellationTokenSource _stopTokenSource = new();
-    private double _currentLinearPositionSteps;
+    private readonly CancellationTokenSource _disposeTokenSource = new();
+    private volatile Motion? _currentMotion;
     private bool _disposed;
-    private volatile bool _stopRequested;
     private double _targetRpm;
 
-    // --- rotary axis state ---
-    private readonly SemaphoreSlim _rotaryPositionLock = new(1, 1);
-    private double _currentRotaryPositionSteps;
+    // Written only by the motion thread. The linear count is never reset, because the rotary position is
+    // derived from it; ResetPositionAsync moves the zero point instead.
+    private long _linearSteps;
+    private long _rotarySteps;
+    private long _linearZeroSteps;
+
+    // Where the current gear ratio took effect. Used only while holding _motionLock.
+    private double _rotaryStepsPerLinearStep;
+    private long _gearLinearOrigin;
+    private long _gearRotaryOrigin;
+
+    private volatile bool _isMinLimitSwitchTriggered;
+    private volatile bool _isMaxLimitSwitchTriggered;
 
     // -----------------------------------------------------------------------
     // Properties
     // -----------------------------------------------------------------------
 
     /// <inheritdoc/>
-    public double CurrentPositionInches
-    {
-        get
-        {
-            _positionLock.Wait();
-            try
-            {
-                var linear = _config.LinearAxisConfig;
-                return _currentLinearPositionSteps / (int)linear.StepsPerRevolution / linear.LeadScrewThreadsPerInch;
-            }
-            finally
-            {
-                _positionLock.Release();
-            }
-        }
-    }
+    public double CurrentPositionInches =>
+        (Interlocked.Read(ref _linearSteps) - Interlocked.Read(ref _linearZeroSteps)) / LinearStepsPerInch;
 
     /// <inheritdoc/>
-    public double CurrentRotaryPositionDegrees
-    {
-        get
-        {
-            _rotaryPositionLock.Wait();
-            try
-            {
-                return _currentRotaryPositionSteps / (int)_config.RotaryAxisConfig.StepsPerRevolution * 360.0;
-            }
-            finally
-            {
-                _rotaryPositionLock.Release();
-            }
-        }
-    }
+    public double CurrentRotaryPositionDegrees =>
+        Interlocked.Read(ref _rotarySteps) * 360.0 / (int)_config.RotaryAxisConfig.StepsPerRevolution;
 
     /// <inheritdoc/>
-    public bool IsMinLimitSwitchTriggered { get; private set; }
+    public bool IsMinLimitSwitchTriggered => _isMinLimitSwitchTriggered;
 
     /// <inheritdoc/>
-    public bool IsMaxLimitSwitchTriggered { get; private set; }
+    public bool IsMaxLimitSwitchTriggered => _isMaxLimitSwitchTriggered;
 
     /// <inheritdoc/>
     public event EventHandler? MinLimitSwitchTriggered;
 
     /// <inheritdoc/>
     public event EventHandler? MaxLimitSwitchTriggered;
+
+    private double LinearStepsPerInch =>
+        _config.LinearAxisConfig.LeadScrewThreadsPerInch * (int)_config.LinearAxisConfig.StepsPerRevolution;
 
     // -----------------------------------------------------------------------
     // Constructor
@@ -130,7 +127,7 @@ public class SynchronizedDualAxisController : ISynchronizedDualAxisController
     }
 
     // -----------------------------------------------------------------------
-    // GPIO initialisation
+    // GPIO initialization
     // -----------------------------------------------------------------------
 
     private void InitializePins()
@@ -160,8 +157,8 @@ public class SynchronizedDualAxisController : ISynchronizedDualAxisController
         _gpio.RegisterCallbackForPinValueChangedEvent(lin.MinLimitSwitchPin, PinEventTypes.Falling | PinEventTypes.Rising, OnMinLimitSwitchChanged);
         _gpio.RegisterCallbackForPinValueChangedEvent(lin.MaxLimitSwitchPin, PinEventTypes.Falling | PinEventTypes.Rising, OnMaxLimitSwitchChanged);
 
-        IsMinLimitSwitchTriggered = _gpio.Read(lin.MinLimitSwitchPin) == PinValue.Low;
-        IsMaxLimitSwitchTriggered = _gpio.Read(lin.MaxLimitSwitchPin) == PinValue.Low;
+        _isMinLimitSwitchTriggered = _gpio.Read(lin.MinLimitSwitchPin) == PinValue.Low;
+        _isMaxLimitSwitchTriggered = _gpio.Read(lin.MaxLimitSwitchPin) == PinValue.Low;
 
         // ---- rotary axis ----
         CloseIfOpen(rot.PulsePin);
@@ -184,26 +181,28 @@ public class SynchronizedDualAxisController : ISynchronizedDualAxisController
     }
 
     // -----------------------------------------------------------------------
-    // Limit switch callbacks
+    // Limit switches
     // -----------------------------------------------------------------------
 
     private void OnMinLimitSwitchChanged(object sender, PinValueChangedEventArgs e)
     {
-        IsMinLimitSwitchTriggered = e.ChangeType == PinEventTypes.Falling;
+        _isMinLimitSwitchTriggered = e.ChangeType == PinEventTypes.Falling;
         _logger.LogInformation("Min limit switch {Status} (Pin {Pin})",
-            IsMinLimitSwitchTriggered ? "triggered" : "released",
+            _isMinLimitSwitchTriggered ? "triggered" : "released",
             _config.LinearAxisConfig.MinLimitSwitchPin);
         MinLimitSwitchTriggered?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnMaxLimitSwitchChanged(object sender, PinValueChangedEventArgs e)
     {
-        IsMaxLimitSwitchTriggered = e.ChangeType == PinEventTypes.Falling;
+        _isMaxLimitSwitchTriggered = e.ChangeType == PinEventTypes.Falling;
         _logger.LogInformation("Max limit switch {Status} (Pin {Pin})",
-            IsMaxLimitSwitchTriggered ? "triggered" : "released",
+            _isMaxLimitSwitchTriggered ? "triggered" : "released",
             _config.LinearAxisConfig.MaxLimitSwitchPin);
         MaxLimitSwitchTriggered?.Invoke(this, EventArgs.Empty);
     }
+
+    private bool IsLimitTriggeredAhead(bool forward) => forward ? _isMaxLimitSwitchTriggered : _isMinLimitSwitchTriggered;
 
     // -----------------------------------------------------------------------
     // Public API
@@ -212,91 +211,46 @@ public class SynchronizedDualAxisController : ISynchronizedDualAxisController
     /// <inheritdoc/>
     public async Task MoveInchesAsync(double inches, double rpm, CancellationToken cancellationToken = default)
     {
-        if (rpm <= 0)
-            throw new ArgumentException("RPM must be greater than zero", nameof(rpm));
+        ThrowIfInvalidRpm(rpm);
 
-        await _motionLock.WaitAsync(cancellationToken);
-        try
+        await RunMotionAsync(motion =>
         {
-            _stopRequested = false;
+            var steps = InchesToSteps(inches);
+            var end = RunSegment(motion, forward: steps >= 0, Math.Abs(steps), rpm, followTargetSpeed: true);
 
-            var lin = _config.LinearAxisConfig;
-            var totalSteps = (int)(inches * lin.LeadScrewThreadsPerInch * (int)lin.StepsPerRevolution);
-            bool forward = totalSteps >= 0;
-
-            SetLinearDirection(forward);
-            SetRotaryDirection(forward);
-            EnableMotors();
-
-            try
-            {
-                await ExecuteMotionAsync(Math.Abs(totalSteps), rpm, forward, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected when motion is cancelled
-            }
-            finally
-            {
-                DisableMotors();
-            }
-        }
-        finally
-        {
-            _motionLock.Release();
-        }
+            if (end == SegmentEnd.LimitSwitch)
+                _logger.LogWarning("Move of {Inches} in stopped by the {Limit} limit switch", inches, steps >= 0 ? "max" : "min");
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
     public async Task RunToLimitSwitchAsync(LimitSwitch direction, double rpm, CancellationToken cancellationToken = default)
     {
-        if (rpm <= 0)
-            throw new ArgumentException("RPM must be greater than zero", nameof(rpm));
+        ThrowIfInvalidRpm(rpm);
 
-        await _motionLock.WaitAsync(cancellationToken);
-        try
-        {
-            _stopRequested = false;
+        await RunMotionAsync(
+            motion => RunSegment(motion, forward: direction == LimitSwitch.Max, steps: null, rpm, followTargetSpeed: true),
+            cancellationToken).ConfigureAwait(false);
+    }
 
-            bool toMax = direction == LimitSwitch.Max;
-            SetLinearDirection(toMax);
-            SetRotaryDirection(toMax);
-            EnableMotors();
+    /// <inheritdoc/>
+    public async Task<bool> HomeAsync(double rpm, CancellationToken cancellationToken = default)
+    {
+        ThrowIfInvalidRpm(rpm);
 
-            try
-            {
-                await ExecuteMotionInternalAsync(
-                    direction: toMax,
-                    initialRpm: rpm,
-                    maxSteps: null,
-                    shouldStartDeceleration: (step, accelSteps) =>
-                    {
-                        if (step < accelSteps) return false;
-                        return toMax ? IsMaxLimitSwitchTriggered : IsMinLimitSwitchTriggered;
-                    },
-                    maxDecelerationSteps: 300,
-                    cancellationToken: cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected when stopped
-            }
-            finally
-            {
-                DisableMotors();
-            }
-        }
-        finally
-        {
-            _motionLock.Release();
-        }
+        var homed = false;
+        await RunMotionAsync(motion => homed = Home(motion, rpm), cancellationToken).ConfigureAwait(false);
+        return homed;
     }
 
     /// <inheritdoc/>
     public async Task StopAsync()
     {
-        _stopRequested = true;
-        await Task.CompletedTask;
+        var motion = _currentMotion;
+        if (motion is null) return;
+
+        motion.StopRequested = true;
+        await motion.Finished.ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -308,346 +262,322 @@ public class SynchronizedDualAxisController : ISynchronizedDualAxisController
             return;
         }
 
-        Interlocked.Exchange(ref _targetRpm, rpm);
+        Volatile.Write(ref _targetRpm, rpm);
         _logger.LogInformation("Target RPM updated to {Rpm}", rpm);
     }
 
     /// <inheritdoc/>
-    public async Task ResetPositionAsync()
+    public Task ResetPositionAsync()
     {
-        await _positionLock.WaitAsync();
-        try
-        {
-            _currentLinearPositionSteps = 0;
-        }
-        finally
-        {
-            _positionLock.Release();
-        }
+        Interlocked.Exchange(ref _linearZeroSteps, Interlocked.Read(ref _linearSteps));
+        return Task.CompletedTask;
     }
+
+    private static void ThrowIfInvalidRpm(double rpm)
+    {
+        if (!(rpm > 0))
+            throw new ArgumentException("RPM must be greater than zero", nameof(rpm));
+    }
+
+    private long InchesToSteps(double inches) => (long)Math.Round(inches * LinearStepsPerInch, MidpointRounding.AwayFromZero);
 
     // -----------------------------------------------------------------------
     // Enable / direction helpers
     // -----------------------------------------------------------------------
 
-    private void SetLinearDirection(bool forward)
+    /// <summary>
+    /// Sets both direction pins and gives the drivers time to register them before the first pulse.
+    /// Note: the rotary direction is inverted relative to the linear direction.
+    /// </summary>
+    private void SetDirection(bool forward)
     {
         _gpio.Write(_config.LinearAxisConfig.DirectionPin, forward ? PinValue.Low : PinValue.High);
-    }
-
-    /// <summary>
-    ///  Sets the rotary direction pin based on the desired linear direction and gear ratio.
-    ///  Note: the rotary direction is inverted relative to the linear direction.
-    /// </summary>
-    /// <param name="forward"></param>
-    private void SetRotaryDirection(bool forward)
-    {
         _gpio.Write(_config.RotaryAxisConfig.DirectionPin, forward ? PinValue.High : PinValue.Low);
+        SpinUntil(Stopwatch.GetTimestamp() + (long)(DirectionSetupMicroseconds * TicksPerMicrosecond));
     }
 
-    private void EnableMotors()
+    private void SetMotorsEnabled(bool enabled)
     {
-        var lin = _config.LinearAxisConfig;
-        var rot = _config.RotaryAxisConfig;
+        var value = enabled ? PinValue.Low : PinValue.High;
 
-        if (lin.EnablePin.HasValue)
-            _gpio.Write(lin.EnablePin.Value, PinValue.Low);
+        if (_config.LinearAxisConfig.EnablePin is { } linearPin)
+            _gpio.Write(linearPin, value);
 
-        if (rot.EnablePin.HasValue)
-            _gpio.Write(rot.EnablePin.Value, PinValue.Low);
-    }
-
-    private void DisableMotors()
-    {
-        var lin = _config.LinearAxisConfig;
-        var rot = _config.RotaryAxisConfig;
-
-        if (lin.EnablePin.HasValue)
-            _gpio.Write(lin.EnablePin.Value, PinValue.High);
-
-        if (rot.EnablePin.HasValue)
-            _gpio.Write(rot.EnablePin.Value, PinValue.High);
+        if (_config.RotaryAxisConfig.EnablePin is { } rotaryPin)
+            _gpio.Write(rotaryPin, value);
     }
 
     // -----------------------------------------------------------------------
     // Motion execution
     // -----------------------------------------------------------------------
 
-    /// <summary>
-    /// Executes a fixed-step motion sequence with full acceleration / deceleration profile.
-    /// </summary>
-    internal Task ExecuteMotionAsync(int steps, double rpm, bool direction, CancellationToken cancellationToken)
+    private enum SegmentEnd { Completed, Stopped, LimitSwitch, ConditionMet }
+
+    /// <summary>One public motion call, which may consist of several segments.</summary>
+    private sealed class Motion(CancellationToken cancellationToken)
     {
-        return ExecuteMotionInternalAsync(
-            direction: direction,
-            initialRpm: rpm,
-            maxSteps: steps,
-            shouldStartDeceleration: (_, __) => false,
-            maxDecelerationSteps: null,
-            cancellationToken: cancellationToken);
+        private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public volatile bool StopRequested;
+        public CancellationToken CancellationToken { get; } = cancellationToken;
+        public Task Finished => _finished.Task;
+        public void SetFinished() => _finished.TrySetResult();
     }
 
     /// <summary>
-    /// Unified motion execution engine that drives both the linear and rotary steppers in a single
-    /// step-generation loop.
+    /// Runs <paramref name="body"/> on a dedicated thread, one motion at a time, with the motors enabled.
     /// </summary>
     /// <remarks>
-    /// The rotary axis uses a DDA accumulator to fire the correct number of pulses per linear step
-    /// without any long-term drift.  The per-step delay is identical for both axes; rotary pulses are
-    /// inserted within the step period using stopwatch-anchored timing so the linear step timing is
-    /// never disturbed.
+    /// The body busy-waits between pulses for the whole motion, so it must not occupy a thread pool thread.
+    /// Awaits don't return to the caller's context, so that <see cref="Dispose"/> can wait on the UI thread.
     /// </remarks>
-    private Task ExecuteMotionInternalAsync(
-        bool direction,
-        double initialRpm,
-        int? maxSteps,
-        Func<int, int, bool> shouldStartDeceleration,
-        int? maxDecelerationSteps,
-        CancellationToken cancellationToken)
+    private async Task RunMotionAsync(Action<Motion> body, CancellationToken cancellationToken)
     {
-        Interlocked.Exchange(ref _targetRpm, initialRpm);
+        ObjectDisposedException.ThrowIf(_disposed, this);
 
-        return Task.Run(async () =>
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeTokenSource.Token);
+        await _motionLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+
+        var motion = new Motion(linkedCts.Token);
+        try
         {
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopTokenSource.Token);
+            _currentMotion = motion;
 
-            var lin = _config.LinearAxisConfig;
-            var rot = _config.RotaryAxisConfig;
-
-            var currentRpm = Interlocked.CompareExchange(ref _targetRpm, 0, 0);
-            var maxLinStepsPerSec = (currentRpm * (int)lin.StepsPerRevolution) / 60.0;
-            var targetDelayMicroseconds = 1_000_000.0 / maxLinStepsPerSec;
-
-            // David Austin initial delay: c0 = 0.676 * sqrt(2/α) * 10^6
-            var initialDelayMicroseconds = 0.676 * Math.Sqrt(2.0 / lin.Acceleration) * 1_000_000.0;
-
-            var accelerationSteps = (int)((maxLinStepsPerSec * maxLinStepsPerSec) / (2.0 * lin.Acceleration));
-            var decelerationSteps = accelerationSteps;
-
-            if (maxDecelerationSteps.HasValue)
-                decelerationSteps = Math.Min(decelerationSteps, maxDecelerationSteps.Value);
-
-            if (maxSteps.HasValue && accelerationSteps + decelerationSteps > maxSteps.Value)
+            var result = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thread = new Thread(() =>
             {
-                accelerationSteps = maxSteps.Value / 2;
-                decelerationSteps = maxSteps.Value - accelerationSteps;
-            }
-
-            // DDA: rotary steps per linear step = gearRatio × rotarySPR / linearSPR
-            // Using an accumulator so the sub-step fraction is never lost → zero drift.
-            double rotaryStepsPerLinearStep = _config.GearRatio
-                * (int)rot.StepsPerRevolution
-                / (double)(int)lin.StepsPerRevolution;
-
-            if (maxSteps.HasValue)
-            {
-                _logger.LogDebug("Synchronized motion | LinearSteps={Steps}, MaxLinStepsPerSec={MaxSPS:n1}, " +
-                    "AccelSteps={Accel}, DecelSteps={Decel}, InitDelay={Init:n1}µs, TargetDelay={Target:n1}µs, " +
-                    "RotaryStepsPerLinearStep={Ratio:n4}",
-                    maxSteps.Value, maxLinStepsPerSec, accelerationSteps, decelerationSteps,
-                    initialDelayMicroseconds, targetDelayMicroseconds, rotaryStepsPerLinearStep);
-            }
-
-            double delayMicroseconds = initialDelayMicroseconds;
-            double rotaryAccumulator = 0.0;
-            bool stopRequested = false;
-            bool externalDecelTrigger = false;
-            int decelStepCounter = 0;
-            int step = 0;
-
-            while (true)
-            {
-                // Hard cancellation — emergency stop, throw immediately without deceleration
-                if (linkedCts.Token.IsCancellationRequested)
-                    linkedCts.Token.ThrowIfCancellationRequested();
-
-                // Completed all requested steps?
-                if (maxSteps.HasValue && step >= maxSteps.Value)
-                    break;
-
-                // Dynamic speed update while in constant-speed phase
-                if (!externalDecelTrigger && !stopRequested && step >= accelerationSteps)
-                {
-                    var latestRpm = Interlocked.CompareExchange(ref _targetRpm, 0, 0);
-                    if (Math.Abs(currentRpm - latestRpm) > 0.01)
-                    {
-                        currentRpm = latestRpm;
-                        maxLinStepsPerSec = (currentRpm * (int)lin.StepsPerRevolution) / 60.0;
-                        targetDelayMicroseconds = 1_000_000.0 / maxLinStepsPerSec;
-
-                        var newDecelSteps = (int)((maxLinStepsPerSec * maxLinStepsPerSec) / (2.0 * lin.Acceleration));
-                        if (maxDecelerationSteps.HasValue)
-                            newDecelSteps = Math.Min(newDecelSteps, maxDecelerationSteps.Value);
-
-                        if (maxSteps.HasValue)
-                        {
-                            var remaining = maxSteps.Value - step;
-                            decelerationSteps = newDecelSteps < remaining ? newDecelSteps : Math.Max(1, remaining / 2);
-                            _logger.LogInformation("Speed changed to {Rpm} RPM (step {Step}/{Total}, decel steps: {Decel})",
-                                currentRpm, step, maxSteps.Value, decelerationSteps);
-                        }
-                        else
-                        {
-                            decelerationSteps = newDecelSteps;
-                            _logger.LogInformation("Speed changed to {Rpm} RPM (decel steps: {Decel})", currentRpm, decelerationSteps);
-                        }
-                    }
-                }
-
-                // Graceful stop requested via StopAsync()
-                if (!stopRequested && _stopRequested)
-                {
-                    stopRequested = true;
-
-                    if (step < accelerationSteps)
-                    {
-                        decelerationSteps = Math.Max(1, step);
-                        _logger.LogInformation("Stop during acceleration at step {Step} → decel for {Decel} steps.", step, decelerationSteps);
-                    }
-                    else
-                    {
-                        _logger.LogInformation("Stop during constant speed → decel for {Decel} steps.", decelerationSteps);
-                    }
-                }
-
-                // External trigger (e.g. limit switch)
-                if (!externalDecelTrigger && !stopRequested && shouldStartDeceleration(step, accelerationSteps))
-                    externalDecelTrigger = true;
-
-                // ---- compute delay for this step ----
-                if (externalDecelTrigger || stopRequested)
-                {
-                    if (decelStepCounter >= decelerationSteps)
-                        break;
-
-                    int decelStep = decelerationSteps - decelStepCounter;
-                    if (decelStep > 0)
-                        delayMicroseconds += (2.0 * delayMicroseconds) / ((4.0 * decelStep) - 1.0);
-
-                    decelStepCounter++;
-                }
-                else if (step < accelerationSteps)
-                {
-                    // Acceleration — David Austin: cn = cn-1 - (2·cn-1)/(4n+1)
-                    if (step > 0)
-                        delayMicroseconds -= (2.0 * delayMicroseconds) / ((4.0 * step) + 1.0);
-                }
-                else
-                {
-                    // Constant speed / planned deceleration for fixed-step moves
-                    if (maxSteps.HasValue && step >= maxSteps.Value - decelerationSteps)
-                    {
-                        int decelStep = maxSteps.Value - step;
-                        if (decelStep > 0)
-                            delayMicroseconds += (2.0 * delayMicroseconds) / ((4.0 * decelStep) - 1.0);
-                    }
-                    else
-                    {
-                        delayMicroseconds = targetDelayMicroseconds;
-                    }
-                }
-
-                _logger.LogDebug("Step {Step}: delay={Delay:n1}µs, rotaryAcc={Acc:n4}", step, delayMicroseconds, rotaryAccumulator);
-
-                // ---- fire the linear pulse and any rotary pulses within one step period ----
-                FireStepPeriod((int)delayMicroseconds, ref rotaryAccumulator, rotaryStepsPerLinearStep, direction);
-
-                // ---- update positions (thread-safe) ----
-                await _positionLock.WaitAsync(linkedCts.Token);
                 try
                 {
-                    _currentLinearPositionSteps += direction ? 1 : -1;
+                    SetMotorsEnabled(true);
+                    try
+                    {
+                        body(motion);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Expected when motion is cancelled
+                    }
+                    finally
+                    {
+                        SetMotorsEnabled(false);
+                    }
+                    result.SetResult();
                 }
-                finally
+                catch (Exception ex)
                 {
-                    _positionLock.Release();
+                    result.SetException(ex);
                 }
+            })
+            {
+                Name = "Step generator",
+                IsBackground = true
+            };
+            thread.Start();
 
-                step++;
-            }
-
-            _stopRequested = false;
-        });
+            await result.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            _currentMotion = null;
+            _motionLock.Release();
+            motion.SetFinished();
+        }
     }
 
     /// <summary>
-    /// Executes one linear step pulse and all rotary step pulses that fall within its period.
+    /// Finds the min limit switch, backs off it, then approaches again at a low fixed speed, so that zero
+    /// ends up in the same place whatever speed the switch was first hit at.
     /// </summary>
-    /// <remarks>
-    /// The entire period of <paramref name="totalPeriodMicroseconds"/> is consumed here using
-    /// stopwatch-anchored timing so the outer loop always advances at the correct rate.
-    /// Rotary pulses are spaced evenly inside the period.
-    /// </remarks>
-    private void FireStepPeriod(int totalPeriodMicroseconds, ref double rotaryAccumulator, double rotaryStepsPerLinearStep, bool direction)
+    /// <returns><c>false</c> if stopped before reaching home.</returns>
+    private bool Home(Motion motion, double rpm)
     {
-        var rot = _config.RotaryAxisConfig;
+        if (RunSegment(motion, forward: false, steps: null, rpm, followTargetSpeed: true) == SegmentEnd.Stopped)
+            return false;
+        Pause(motion, HomingPause);
 
-        // Advance DDA accumulator
-        rotaryAccumulator += rotaryStepsPerLinearStep;
-        int rotaryPulsesThisStep = (int)rotaryAccumulator;
-        rotaryAccumulator -= rotaryPulsesThisStep; // keep fractional remainder
+        var end = RunSegment(motion, forward: true, InchesToSteps(HomingMaxBackOffInches), HomingBackOffRpm,
+            followTargetSpeed: false, until: () => !_isMinLimitSwitchTriggered);
+        if (end == SegmentEnd.Stopped)
+            return false;
 
-        // Update rotary position counter (best-effort; not awaited here to keep timing tight)
-        if (rotaryPulsesThisStep > 0)
+        end = RunSegment(motion, forward: true, InchesToSteps(HomingClearanceInches), HomingBackOffRpm, followTargetSpeed: false);
+        if (end == SegmentEnd.Stopped)
+            return false;
+        Pause(motion, HomingPause);
+
+        if (_isMinLimitSwitchTriggered)
+            throw new InvalidOperationException("The min limit switch did not release after backing off it. Position was not reset.");
+
+        // Everything backed off, plus a margin. If the switch isn't found by then, something is wrong with it.
+        end = RunSegment(motion, forward: false, InchesToSteps(HomingMaxBackOffInches + 2 * HomingClearanceInches), HomingApproachRpm,
+            followTargetSpeed: false);
+        if (end == SegmentEnd.Stopped)
+            return false;
+        if (end != SegmentEnd.LimitSwitch)
+            throw new InvalidOperationException("The min limit switch was not found again after backing off it. Position was not reset.");
+
+        Interlocked.Exchange(ref _linearZeroSteps, Interlocked.Read(ref _linearSteps));
+        _logger.LogInformation("Homed to the min limit switch");
+        return true;
+    }
+
+    private static void Pause(Motion motion, TimeSpan duration)
+    {
+        if (motion.CancellationToken.WaitHandle.WaitOne(duration))
+            motion.CancellationToken.ThrowIfCancellationRequested();
+    }
+
+    /// <summary>
+    /// Moves both axes in one direction, from rest to rest.
+    /// </summary>
+    /// <param name="motion">The motion this segment belongs to.</param>
+    /// <param name="forward">True towards the max limit switch, false towards the min.</param>
+    /// <param name="steps">Number of linear steps, or null to run until something stops the motion.</param>
+    /// <param name="rpm">Linear axis speed.</param>
+    /// <param name="followTargetSpeed">Whether <see cref="SetTargetSpeed"/> can change the speed during the segment.</param>
+    /// <param name="until">Optional condition that slows the segment to a stop once true.</param>
+    private SegmentEnd RunSegment(Motion motion, bool forward, long? steps, double rpm, bool followTargetSpeed, Func<bool>? until = null)
+    {
+        if (motion.StopRequested)
+            return SegmentEnd.Stopped;
+        if (IsLimitTriggeredAhead(forward))
+            return SegmentEnd.LimitSwitch;
+
+        if (followTargetSpeed)
+            Volatile.Write(ref _targetRpm, rpm);
+
+        var lin = _config.LinearAxisConfig;
+        var ramp = new SpeedRamp(lin.Acceleration);
+        var targetDelay = RpmToDelay(rpm);
+        var remaining = steps ?? long.MaxValue;
+        var direction = forward ? 1 : -1;
+        var end = SegmentEnd.Completed;
+
+        UpdateGearing();
+        SetDirection(forward);
+
+        var linearSteps = _linearSteps;
+        var rotarySteps = _rotarySteps;
+        var stepStart = Stopwatch.GetTimestamp();
+
+        while (true)
         {
-            _rotaryPositionLock.Wait();
-            try
+            // Hard cancellation — emergency stop, without deceleration
+            motion.CancellationToken.ThrowIfCancellationRequested();
+
+            if (followTargetSpeed)
             {
-                _currentRotaryPositionSteps += direction ? rotaryPulsesThisStep : -rotaryPulsesThisStep;
+                var latestRpm = Volatile.Read(ref _targetRpm);
+                if (latestRpm != rpm)
+                {
+                    rpm = latestRpm;
+                    targetDelay = RpmToDelay(rpm);
+                    var stepsPerSecond = 1_000_000.0 / targetDelay;
+                    _logger.LogInformation("Speed changed to {Rpm} RPM (decel steps: {Decel})",
+                        rpm, (int)(stepsPerSecond * stepsPerSecond / (2.0 * lin.Acceleration)));
+                }
             }
-            finally
+
+            // The limit switch takes priority, because its stopping distance is limited
+            if (end != SegmentEnd.LimitSwitch && IsLimitTriggeredAhead(forward))
             {
-                _rotaryPositionLock.Release();
+                end = SegmentEnd.LimitSwitch;
+                ramp.BeginStop(MaxLimitDecelerationSteps);
+                _logger.LogInformation("Limit switch reached → decel for {Decel} steps.", ramp.StepsToStop);
             }
-        }
-
-        long freq = Stopwatch.Frequency;
-        long periodTicks = (long)(totalPeriodMicroseconds * (freq / 1_000_000.0));
-
-        if (rotaryPulsesThisStep == 0)
-        {
-            // Simple case — just fire the linear pulse and consume the full period
-            long start = Stopwatch.GetTimestamp();
-
-            _gpio.Write(_config.LinearAxisConfig.PulsePin, PinValue.High);
-            SpinUntil(start, periodTicks / 2);
-
-            _gpio.Write(_config.LinearAxisConfig.PulsePin, PinValue.Low);
-            SpinUntil(start, periodTicks);
-        }
-        else
-        {
-            // Interleaved case — divide period into (rotaryPulsesThisStep + 1) sub-slots.
-            // Linear pulse fires at the start; rotary pulses are evenly spread within the window.
-            long slotTicks = periodTicks / (rotaryPulsesThisStep + 1);
-            long start = Stopwatch.GetTimestamp();
-
-            // Linear HIGH for first half-slot
-            _gpio.Write(_config.LinearAxisConfig.PulsePin, PinValue.High);
-            SpinUntil(start, slotTicks / 2);
-
-            _gpio.Write(_config.LinearAxisConfig.PulsePin, PinValue.Low);
-            SpinUntil(start, slotTicks);
-
-            // Rotary pulses fill the remaining slots
-            for (int r = 0; r < rotaryPulsesThisStep; r++)
+            else if (end == SegmentEnd.Completed && motion.StopRequested)
             {
-                long slotStart = start + slotTicks * (r + 1);
-                long halfSlot = slotTicks / 2;
-
-                _gpio.Write(rot.PulsePin, PinValue.High);
-                SpinUntil(slotStart, halfSlot);
-
-                _gpio.Write(rot.PulsePin, PinValue.Low);
-                SpinUntil(slotStart, slotTicks);
+                end = SegmentEnd.Stopped;
+                ramp.BeginStop();
+                _logger.LogInformation("Stop requested → decel for {Decel} steps.", ramp.StepsToStop);
             }
+            else if (end == SegmentEnd.Completed && until is not null && until())
+            {
+                end = SegmentEnd.ConditionMet;
+                ramp.BeginStop();
+            }
+
+            if (!ramp.TryGetNextDelay(targetDelay, remaining, out var delayMicroseconds))
+                return end;
+
+            linearSteps += direction;
+            var rotaryTarget = RotaryStepsAt(linearSteps);
+            FireStepPeriod(ref stepStart, delayMicroseconds, (int)Math.Abs(rotaryTarget - rotarySteps));
+            rotarySteps = rotaryTarget;
+
+            Interlocked.Exchange(ref _linearSteps, linearSteps);
+            Interlocked.Exchange(ref _rotarySteps, rotarySteps);
+            remaining--;
         }
     }
 
-    /// <summary>Busy-waits until <paramref name="elapsedTicks"/> have passed since <paramref name="origin"/>.</summary>
-    private static void SpinUntil(long origin, long elapsedTicks)
+    private double RpmToDelay(double rpm) => 60_000_000.0 / (rpm * (int)_config.LinearAxisConfig.StepsPerRevolution);
+
+    // -----------------------------------------------------------------------
+    // Gearing
+    // -----------------------------------------------------------------------
+
+    /// <summary>Applies a changed gear ratio from the current position on, without moving the rotary axis.</summary>
+    private void UpdateGearing()
     {
-        while (Stopwatch.GetTimestamp() - origin < elapsedTicks) { }
+        var ratio = _config.GearRatio
+            * (int)_config.RotaryAxisConfig.StepsPerRevolution
+            / (int)_config.LinearAxisConfig.StepsPerRevolution;
+
+        if (ratio == _rotaryStepsPerLinearStep) return;
+
+        _rotaryStepsPerLinearStep = ratio;
+        _gearLinearOrigin = _linearSteps;
+        _gearRotaryOrigin = _rotarySteps;
+    }
+
+    /// <summary>The rotary position, to the nearest step, that belongs to a linear position.</summary>
+    private long RotaryStepsAt(long linearSteps) =>
+        _gearRotaryOrigin + (long)Math.Floor((linearSteps - _gearLinearOrigin) * _rotaryStepsPerLinearStep + 0.5);
+
+    // -----------------------------------------------------------------------
+    // Pulse generation
+    // -----------------------------------------------------------------------
+
+    /// <summary>
+    /// Fires one linear pulse, then any rotary pulses spaced evenly over the rest of the step period.
+    /// </summary>
+    /// <param name="stepStart">When this step is due. Updated to when the next one is due.</param>
+    /// <param name="periodMicroseconds">Length of the step.</param>
+    /// <param name="rotaryPulses">Number of rotary pulses in this step.</param>
+    private void FireStepPeriod(ref long stepStart, double periodMicroseconds, int rotaryPulses)
+    {
+        var period = (long)(periodMicroseconds * TicksPerMicrosecond);
+
+        // Each step is timed from when it was due, so time spent between steps doesn't slow the motor down.
+        // After a longer hiccup, catch up by at most 10% of a step: a burst of short steps could stall the motor.
+        var start = Math.Max(stepStart, Stopwatch.GetTimestamp() - period / 10);
+        var slot = period / (rotaryPulses + 1);
+
+        FirePulse(_config.LinearAxisConfig.PulsePin, start + slot / 2);
+
+        for (var i = 1; i <= rotaryPulses; i++)
+        {
+            SpinUntil(start + slot * i);
+            FirePulse(_config.RotaryAxisConfig.PulsePin, start + slot * i + slot / 2);
+        }
+
+        stepStart = start + period;
+        SpinUntil(stepStart);
+    }
+
+    /// <summary>Drives a pin high now and low at <paramref name="lowAt"/>, or later if the pulse would be too short.</summary>
+    private void FirePulse(int pin, long lowAt)
+    {
+        _gpio.Write(pin, PinValue.High);
+        SpinUntil(Math.Max(lowAt, Stopwatch.GetTimestamp() + (long)(MinPulseMicroseconds * TicksPerMicrosecond)));
+        _gpio.Write(pin, PinValue.Low);
+    }
+
+    /// <summary>Busy-waits until the given <see cref="Stopwatch"/> timestamp.</summary>
+    private static void SpinUntil(long timestamp)
+    {
+        while (Stopwatch.GetTimestamp() < timestamp) { }
     }
 
     // -----------------------------------------------------------------------
@@ -658,14 +588,13 @@ public class SynchronizedDualAxisController : ISynchronizedDualAxisController
     public void Dispose()
     {
         if (_disposed) return;
-
-        _stopTokenSource?.Cancel();
-        _stopTokenSource?.Dispose();
-        _positionLock?.Dispose();
-        _rotaryPositionLock?.Dispose();
-        _motionLock?.Dispose();
-        _gpio?.Dispose();
-
         _disposed = true;
+
+        // Let the motion thread finish its current pulse before the pins go away
+        _disposeTokenSource.Cancel();
+        if (_currentMotion is { } motion && !motion.Finished.Wait(TimeSpan.FromSeconds(2)))
+            _logger.LogWarning("Motion did not stop in time while disposing");
+
+        _gpio.Dispose();
     }
 }

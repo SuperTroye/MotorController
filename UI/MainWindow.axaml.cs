@@ -109,13 +109,8 @@ public partial class MainWindow : Window
             _moveCts = new CancellationTokenSource();
 
             SetButtonsEnabled(false);
-            await _motorController.RunToLimitSwitchAsync(LimitSwitch.Min, CurrentRpm, _moveCts.Token);
-
-            // Only reset position if we successfully reached the min limit (not cancelled)
-            if (_motorController.IsMinLimitSwitchTriggered)
-            {
-                await _motorController.ResetPositionAsync();
-            }
+            // Sets the position to zero at the switch, unless stopped before that
+            await _motorController.HomeAsync(CurrentRpm, _moveCts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -170,6 +165,8 @@ public partial class MainWindow : Window
             SpeedLabel.Text = $"{CurrentRpm:F0} RPM";
             await _motorController.MoveInchesAsync(distance, CurrentRpm, _moveCts.Token);
             SpeedLabel.Text = "0 RPM";
+
+            ShowErrorIfStoppedByLimitSwitch(targetPosition);
         }
         catch (Exception ex)
         {
@@ -179,6 +176,16 @@ public partial class MainWindow : Window
         {
             SetButtonsEnabled(true);
         }
+    }
+
+    private void ShowErrorIfStoppedByLimitSwitch(double targetPosition)
+    {
+        // Ignores a few steps' difference: position 0 is right at the min switch
+        var remaining = targetPosition - _motorController.CurrentPositionInches;
+        if (remaining > 0.01 && _motorController.IsMaxLimitSwitchTriggered)
+            ShowError("The max limit switch is triggered. The position was not reached.");
+        else if (remaining < -0.01 && _motorController.IsMinLimitSwitchTriggered)
+            ShowError("The min limit switch is triggered. The position was not reached.");
     }
 
     private async void OnStopButtonClicked(object? sender, RoutedEventArgs e)

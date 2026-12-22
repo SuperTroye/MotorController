@@ -16,6 +16,8 @@ public interface ISynchronizedDualAxisController : IDisposable
     /// Asynchronously moves the device the specified distance in inches at the given speed in revolutions per minute
     /// (RPM).
     /// </summary>
+    /// <remarks>Stops early if the limit switch in the direction of travel triggers. If that switch is already
+    /// triggered, nothing moves. Moving away from a triggered switch is allowed.</remarks>
     /// <param name="inches">The distance to move, in inches. Can be positive or negative to indicate direction.</param>
     /// <param name="rpm">The speed at which to move, in revolutions per minute. Must be greater than zero.</param>
     /// <param name="cancellationToken">A cancellation token that can be used to cancel the move operation.</param>
@@ -40,15 +42,25 @@ public interface ISynchronizedDualAxisController : IDisposable
     Task RunToLimitSwitchAsync(LimitSwitch direction, double rpm, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Sets the target speed in revolutions per minute (RPM).
+    /// Homes the linear axis: runs to the minimum limit switch, backs off, approaches it again slowly and sets the
+    /// position to zero there. Zero therefore doesn't depend on <paramref name="rpm"/>.
+    /// </summary>
+    /// <param name="rpm">The speed, in revolutions per minute, of the first run to the switch. Must be greater than zero.</param>
+    /// <param name="cancellationToken">A cancellation token that can be used to cancel the operation.</param>
+    /// <returns><c>true</c> when homed; <c>false</c> if stopped or cancelled first, in which case the position is not reset.</returns>
+    /// <exception cref="InvalidOperationException">The switch did not release, or did not trigger again.</exception>
+    Task<bool> HomeAsync(double rpm, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Sets the target speed in revolutions per minute (RPM). A motion in progress accelerates or decelerates to it.
     /// </summary>
     /// <param name="rpm"></param>
     void SetTargetSpeed(double rpm);
 
     /// <summary>
-    /// Asynchronously stops the carriage.
+    /// Decelerates the carriage to a stop.
     /// </summary>
-    /// <returns>A task that represents the asynchronous stop operation.</returns>
+    /// <returns>A task that completes once the carriage has stopped.</returns>
     Task StopAsync();
 
     /// <summary>
