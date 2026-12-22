@@ -6,7 +6,7 @@
   <Folder Name="/Scripts/">
     <File Path="Scripts/commands.txt" />
     <File Path="Scripts/MotorController.desktop" />
-    <File Path="Scripts/PREEMPT_RT.txt" />
+    <File Path="Scripts/PREEMPT_RT.md" />
     <File Path="Scripts/samba.txt" />
     <File Path="Scripts/update-and-publish.sh" />
   </Folder>
