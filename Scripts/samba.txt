@@ -14,8 +14,8 @@ sudo nano /etc/samba/smb.conf
 # Scroll to the bottom of the file and add the following lines, 
 # replacing <USERNAME> with your Raspberry Pi username (likely pi):
 
-[pi share]
-comment = Raspberry Pi 5 Samba Share
+[shared]
+comment = Samba Share
 path = /home/troye/shared
 writeable = yes
 browseable = yes
